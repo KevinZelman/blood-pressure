@@ -1,5 +1,5 @@
 /// CABAC, the adaptive arithmetic coder of H.264 (clause 9.3.4). It writes bits, or only counts what they would cost.
-namespace webready
+namespace bloodpressure
 
 pub struct Cabac {
     /// Each context as state * 2 + most likely value.

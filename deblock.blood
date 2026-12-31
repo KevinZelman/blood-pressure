@@ -1,5 +1,5 @@
 /// The deblocking filter (clause 8.7), over a whole picture once it is coded.
-namespace webready
+namespace bloodpressure
 
 /// How strongly to filter between two 4x4 blocks that are not intra coded.
 @inline @overflow(wrap)

@@ -1,5 +1,5 @@
 /// Encoding one picture: choosing how to code each macroblock, and coding it.
-namespace webready
+namespace bloodpressure
 
 /// A picture to encode, extended to whole macroblocks.
 pub struct Src { s: u64, y: Vec<u8>, u: Vec<u8>, v: Vec<u8> }

@@ -1,5 +1,5 @@
 /// Prediction from pixels already coded in the same picture (clause 8.3).
-namespace webready
+namespace bloodpressure
 
 /// Which neighbours a block may read.
 @derive(Copy)

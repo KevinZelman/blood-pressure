@@ -1,5 +1,5 @@
 /// Bit strings, Exp-Golomb numbers and NAL units.
-namespace webready
+namespace bloodpressure
 
 pub struct Bits { bytes: Vec<u8> = [], hold: u32 = 0, n: u32 = 0 }
 

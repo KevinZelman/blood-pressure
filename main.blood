@@ -1,7 +1,7 @@
 /// Makes a video ready to upload. Run it without arguments to see how.
 /// Reading, choosing, encoding and writing are done here. `ffmpeg` only unpacks the old pictures, and packs the
 /// sound again if it has to shrink.
-namespace webready
+namespace bloodpressure
 
 pub enum Stop { Usage, Decoder, TooSmall, Sound }
 
@@ -238,7 +238,7 @@ pub fn run(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let say = "usage: webready [--quality 10..48 | --max-mb N] [--sound KBPS] [--from-601] [--half-rate] [--height ROWS] IN.mp4 OUT.mp4"
+        let say = "usage: blood-pressure [--quality 10..48 | --max-mb N] [--sound KBPS] [--from-601] [--half-rate] [--height ROWS] IN.mp4 OUT.mp4"
         try { run(std.os.args())?; 0 } catch {
             Stop.Usage => { std.sys.Stdio.eprintln(say); 2 }
             Stop.Decoder => { std.sys.Stdio.eprintln("ffmpeg could not unpack the pictures. Is it installed and on your PATH?"); 1 }

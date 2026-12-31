@@ -1,5 +1,5 @@
 Package {
-    name: "webready"
+    name: "bloodpressure"
     version: "0.1.0"
-    entry: "webready.main"
+    entry: "bloodpressure.main"
 }

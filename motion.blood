@@ -1,5 +1,5 @@
 /// Finding where a block came from in another picture.
-namespace webready
+namespace bloodpressure
 
 priv fn mv_costs() -> [u16; 2048] {
     let t: [u16; 2048] = [0; 2048]

@@ -1,5 +1,5 @@
 /// Encoding a closed group of pictures: order, references and headers.
-namespace webready
+namespace bloodpressure
 
 /// The shape of a video.
 @derive(Copy)

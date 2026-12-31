@@ -1,6 +1,6 @@
 /// Deciding where quality matters. A block that later pictures copy is worth more bits than one seen once, so each
 /// block's worth is traced backwards along the motion, at half size, before anything is encoded.
-namespace webready
+namespace bloodpressure
 
 /// What the look at a picture found for one macroblock.
 @derive(Copy)

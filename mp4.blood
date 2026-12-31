@@ -1,5 +1,5 @@
 /// Reading and writing MP4 files (ISO/IEC 14496-12 and -14).
-namespace webready
+namespace bloodpressure
 
 pub enum Bad { NotMp4, NoVideo, Broken }
 

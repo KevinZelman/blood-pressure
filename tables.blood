@@ -1,6 +1,6 @@
 // Tables from ITU-T Rec. H.264. The CABAC tables were read out of Cisco's OpenH264
 // (BSD 2-clause, see THIRD-PARTY.md). The rest were typed in from the standard.
-namespace webready
+namespace bloodpressure
 
 /// Tables 9-12 to 9-33: (m, n) for each context, for I slices and then cabac_init_idc 0 to 2.
 const CTX_INIT: [i8; 3680] = [

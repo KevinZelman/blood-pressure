@@ -1,5 +1,5 @@
 /// Transforms and quantization (clauses 8.5 and, for the forward side, the usual integer inverse of them).
-namespace webready
+namespace bloodpressure
 
 /// How hard one macroblock is quantized, and what a bit is worth against squared error.
 @derive(Copy)

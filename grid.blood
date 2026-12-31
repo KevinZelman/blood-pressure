@@ -1,5 +1,5 @@
 /// What the blocks of a picture look like to their neighbours, and how a macroblock is written.
-namespace webready
+namespace bloodpressure
 
 @derive(Copy, Eq)
 pub enum Slice { I, P, B }

@@ -1,5 +1,5 @@
 /// Pixel work: pictures with half-pixel planes, block differences, and motion-compensated blocks.
-namespace webready
+namespace bloodpressure
 
 /// Luma padding around a picture. Chroma has half of it.
 pub const PAD: u64 = 64

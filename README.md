@@ -1,11 +1,11 @@
-# webready
+# Blood Pressure
 
-An H.264 video encoder written from scratch in [Blood](https://github.com/anomalyco/blood). Give it a finished video and it writes a smaller MP4 that websites and browsers play, with its index first so playback starts right away.
+It squeezes videos. Blood Pressure is an H.264 video encoder written from scratch in the [Blood](https://github.com/anomalyco/blood) language. Give it a finished video and it writes a smaller MP4 that websites and browsers play, with its index first so playback starts right away.
 
-    webready film.mp4 small.mp4                  good quality, whatever size that takes
-    webready --max-mb 7.4 film.mp4 small.mp4     fit under 7,400,000 bytes
+    blood-pressure film.mp4 small.mp4                  good quality, whatever size that takes
+    blood-pressure --max-mb 7.4 film.mp4 small.mp4     fit under 7,400,000 bytes
 
-![The same frame three times: the original at 46.7 MB, webready at 7.4 MB, and x264 at about the same size](docs/comparison.jpg)
+![The same frame three times: the original at 46.7 MB, Blood Pressure at 7.4 MB, and x264 at about the same size](docs/comparison.jpg)
 
 ## What's in it
 
@@ -22,10 +22,10 @@ About 3,700 lines of Blood and no packages:
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.22 or later, and `ffmpeg` on your PATH.
 
-    git clone https://github.com/KevinZelman/webready
-    cd webready
+    git clone https://github.com/KevinZelman/blood-pressure
+    cd blood-pressure
     blood test
-    blood build -o webready
+    blood build -o blood-pressure
 
 It has been run on 64-bit Linux, with Blood 0.0.22 and 0.0.28. It hasn't been tried on macOS or Windows.
 
@@ -47,7 +47,7 @@ AAC sound is copied untouched, unless it would take over a sixth of a small `--m
 
 Two cartoon films at 1080p, against x264 (`medium`, two passes). SSIM is closeness to the original, where 1 is identical.
 
-| Film | webready | x264 |
+| Film | Blood Pressure | x264 |
 |---|---|---|
 | 50 s at 60 fps | 6.5 MB, SSIM 0.964 | 7.0 MB, SSIM 0.961 |
 | 2 min 5 s at 24 fps | 8.1 MB, SSIM 0.939 | 8.0 MB, SSIM 0.940 |
@@ -58,7 +58,7 @@ For very small files, a newer format does better. On the second film, SVT-AV1 re
 
 To check that the pictures are right, compare what the encoder expects with what `ffmpeg` decodes. The files should be identical:
 
-    webready --check mine.yuv in.mp4 out.mp4
+    blood-pressure --check mine.yuv in.mp4 out.mp4
     ffmpeg -i out.mp4 -pix_fmt yuv420p -f rawvideo theirs.yuv
     cmp mine.yuv theirs.yuv
 
