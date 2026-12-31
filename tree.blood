@@ -1,0 +1,157 @@
+/// Deciding where quality matters. A block that later pictures copy is worth more bits than one seen once, so each
+/// block's worth is traced backwards along the motion, at half size, before anything is encoded.
+namespace webready
+
+/// What the look at a picture found for one macroblock.
+@derive(Copy)
+priv struct Glance { alone: u16, moved: u16, ways: u8, a: Mv, b: Mv }
+
+/// Half-size luma, padded and with its half-pixel planes.
+@overflow(wrap)
+priv fn shrink(src: Src, mbw: u64, mbh: u64, move into: Pic) -> Pic {
+    let p = into
+    for y in 0..mbh * 8 {
+        let r = p.y0() + y * p.s
+        let a: [u8] = src.y[2 * y * src.s..2 * y * src.s + src.s]
+        let b: [u8] = src.y[(2 * y + 1) * src.s..(2 * y + 1) * src.s + src.s]
+        for x in 0..mbw * 8 { p.y[r + x] = (a[2 * x].to_u32() + a[2 * x + 1].to_u32() + b[2 * x].to_u32() + b[2 * x + 1].to_u32() + 2 >> 2).to_u8() }
+    }
+    p.ready()
+    p
+}
+
+/// The cost of an 8x8 block from its own picture alone: the best of three simple predictions.
+@overflow(wrap)
+priv fn alone(p: Pic, at: u64) -> u32 {
+    let s = p.s
+    let up: [u8; 256] = [0; 256]
+    let across: [u8; 256] = [0; 256]
+    let flat: [u8; 256] = [0; 256]
+    let sum: u32 = 8
+    for i in 0..8u64 { sum += p.y[at - s + i].to_u32() + p.y[at + i * s - 1].to_u32() }
+    for y in 0..8u64 {
+        let l = p.y[at + y * s - 1]
+        for x in 0..8u64 { up[y * 16 + x] = p.y[at - s + x]; across[y * 16 + x] = l; flat[y * 16 + x] = (sum >> 4).to_u8() }
+    }
+    std.num.min(satd(p.y, at, s, up, 0, 16, 8, 8), std.num.min(satd(p.y, at, s, across, 0, 16, 8, 8), satd(p.y, at, s, flat, 0, 16, 8, 8)))
+}
+
+priv fn glance(p: Pic, src: Src, past: Pic, next: Pic, step: Step, mbw: u64, mbh: u64) -> Vec<Glance> {
+    let out = Vec.with_capacity<Glance>(mbw * mbh)
+    for my in 0..mbh { for mx in 0..mbw {
+        let own = alone(p, p.y0() + my * 8 * p.s + mx * 8) + 4
+        let g = Glance { alone: std.num.min(own, 65535).to_u16(), moved: std.num.min(own, 65535).to_u16(), ways: 0, a: Mv {}, b: Mv {} }
+        if step.slice != .I {
+            let i = out.len()
+            let left = if mx > 0 { out[i - 1] } else { g }
+            let top = if my > 0 { out[i - mbw] } else { g }
+            let side = if my > 0 && mx + 1 < mbw { out[i - mbw + 1] } else { g }
+            let h = Hunt { px: (mx * 8).to_i32(), py: (my * 8).to_i32(), w: 8, h: 8, guess: Mv {}, price: 16 }
+            let ha = Hunt { guess: Mv { x: middle(left.a.x, top.a.x, side.a.x), y: middle(left.a.y, top.a.y, side.a.y) }, ..h }
+            let a = hunt(past, src, ha, [ha.guess, Mv {}, left.a, top.a, side.a], false)
+            g.a = a.mv
+            let best = a.cost
+            let ways: u8 = 1
+            if step.slice == .B {
+                let hb = Hunt { guess: Mv { x: middle(left.b.x, top.b.x, side.b.x), y: middle(left.b.y, top.b.y, side.b.y) }, ..h }
+                let b = hunt(next, src, hb, [hb.guess, Mv {}, left.b, top.b, side.b], false)
+                g.b = b.mv
+                if b.cost < best { best = b.cost; ways = 2 }
+                let c = both_cost(past, next, src, h.px, h.py, 8, 8, a.mv, b.mv) + 4
+                if c < best { best = c; ways = 3 }
+            }
+            if best < own { g.moved = best.to_u16(); g.ways = ways }
+        }
+        out.push(g)
+    } }
+    out
+}
+
+/// Adds `amount` to the macroblocks that a moved block lands on, by overlap.
+@overflow(wrap)
+priv fn land(mut into: Vec<f32>, mbw: u64, mbh: u64, mx: u64, my: u64, m: Mv, amount: f32) {
+    // Vectors are in quarters of a half-size pixel, so 32 of them cross a block.
+    let x = (mx * 32).to_i32() + m.x.to_i32()
+    let y = (my * 32).to_i32() + m.y.to_i32()
+    let fx = (x & 31).to_f32() / 32.0
+    let fy = (y & 31).to_f32() / 32.0
+    for k in 0..4u64 {
+        let bx = (x >> 5) + (k % 2).to_i32()
+        let by = (y >> 5) + (k / 2).to_i32()
+        if bx < 0 || by < 0 || bx >= mbw.to_i32() || by >= mbh.to_i32() { continue }
+        let w = (if k % 2 == 0 { 1.0 - fx } else { fx }) * (if k / 2 == 0 { 1.0 - fy } else { fy })
+        into[by.to_u64() * mbw + bx.to_u64()] += amount * w
+    }
+}
+
+/// How far from the usual qp each macroblock of each step should be coded.
+pub fn worths(frames: [Vec<u8>], shape: Shape, steps: [Step], strength: f64) -> Vec<Vec<i8>> {
+    let mbw = shape.mbw()
+    let mbh = shape.mbh()
+    let seen: Vec<Vec<Glance>> = []
+    let calm: Vec<Vec<f32>> = []
+    let held: Vec<Pic> = []
+    let shows: Vec<u64> = []
+    let none = Pic.blank(16, 16)
+    for n in 0..steps.len() {
+        let step = steps[n]
+        let spare = if held.len() == 5 { shows.reverse(); let _ = try shows.pop(); shows.reverse(); held.reverse(); let p = held.pop() ?? Pic.blank(16, 16); held.reverse(); p } else { Pic.blank(mbw * 8, mbh * 8) }
+        let full = Src.of(frames[step.show], shape.w, shape.h, mbw, mbh)
+        calm.push([(bustle(full, i % mbw, i / mbw) * CALM).to_f32() for i in 0..mbw * mbh])
+        let p = shrink(full, mbw, mbh, move spare)
+        let src = Src { s: p.s, y: p.y.clone(), u: [], v: [] }
+        // `hunt` reads the source from its first pixel, so drop the padding in front of it.
+        src.y = p.y.slice(p.y0(), p.y0() + mbh * 8 * p.s - PAD)
+        let past: u64 = 0
+        let next: u64 = 0
+        for i in 0..shows.len() { if shows[i] == step.past { past = i }; if shows[i] == step.next { next = i } }
+        seen.push(if step.slice == .I { glance(p, src, none, none, step, mbw, mbh) } else { glance(p, src, held[past], held[next], step, mbw, mbh) })
+        if step.kept { held.push(move p); shows.push(step.show) }
+    }
+    let owed: Vec<Vec<f32>> = [Vec.filled(mbw * mbh, 0.0f32) for _ in 0..steps.len()]
+    let place: Vec<u64> = Vec.filled(steps.len(), 0u64)
+    for n in 0..steps.len() { place[steps[n].show] = n }
+    let n = steps.len()
+    while n > 0 {
+        n -= 1
+        let step = steps[n]
+        if step.slice == .I { continue }
+        let to_past: Vec<f32> = std.mem.take(mut owed[place[step.past]])
+        let to_next: Vec<f32> = if step.slice == .B { std.mem.take(mut owed[place[step.next]]) } else { [] }
+        for i in 0..mbw * mbh {
+            let g = seen[n][i]
+            if g.ways == 0 { continue }
+            let own = g.alone.to_f32()
+            let flow = (own + owed[n][i]) * (own - g.moved.to_f32()) / own
+            let each = if g.ways == 3 { flow * 0.5 } else { flow }
+            if g.ways & 1 != 0 { land(mut to_past, mbw, mbh, i % mbw, i / mbw, g.a, each) }
+            if g.ways & 2 != 0 { land(mut to_next, mbw, mbh, i % mbw, i / mbw, g.b, each) }
+        }
+        owed[place[step.past]] = move to_past
+        if step.slice == .B { owed[place[step.next]] = move to_next }
+    }
+    [[worth_qp(seen[k][i].alone.to_f32(), owed[k][i], strength, calm[k][i]) for i in 0..mbw * mbh] for k in 0..steps.len()]
+}
+
+priv fn worth_qp(own: f32, owed: f32, strength: f64, calm: f32) -> i8 {
+    let more = calm.to_f64() - std.f64.log2(((own + owed) / own).to_f64()) * strength
+    std.f64.floor(std.num.clamp(more, -20.0, 10.0) + 0.5).to_i8()
+}
+
+/// How strongly quality follows how busy a block is. Errors show most where a picture is smooth.
+priv const CALM: f64 = 0.7
+
+/// How busy a macroblock is, in doublings of its variance against an ordinary one.
+@overflow(wrap)
+priv fn bustle(src: Src, mx: u64, my: u64) -> f64 {
+    let e = spread(src.y, my * 16 * src.s + mx * 16, src.s, 16) + spread(src.u, my * 8 * (src.s / 2) + mx * 8, src.s / 2, 8) + spread(src.v, my * 8 * (src.s / 2) + mx * 8, src.s / 2, 8)
+    std.f64.log2(std.num.max(e, 1).to_f64()) - 14.4
+}
+
+@overflow(wrap)
+priv fn spread(a: [u8], at: u64, s: u64, size: u64) -> u32 {
+    let sum: u32 = 0
+    let sq: u32 = 0
+    for y in 0..size { for v in a[at + y * s..at + y * s + size] { sum += v.to_u32(); sq += v.to_u32() * v.to_u32() } }
+    sq - (sum.to_u64() * sum.to_u64() / (size * size)).to_u32()
+}

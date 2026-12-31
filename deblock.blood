@@ -1,0 +1,134 @@
+/// The deblocking filter (clause 8.7), over a whole picture once it is coded.
+namespace webready
+
+/// How strongly to filter between two 4x4 blocks that are not intra coded.
+@inline @overflow(wrap)
+priv fn strength(g: Grid, a: u64, b: u64) -> u32 {
+    if g.n[a] != 0 || g.n[b] != 0 { return 2 }
+    if g.ref0[a] != g.ref0[b] || g.ref1[a] != g.ref1[b] { return 1 }
+    if apart(g.mv0[a], g.mv0[b]) || apart(g.mv1[a], g.mv1[b]) { 1 } else { 0 }
+}
+
+@inline @overflow(wrap)
+priv fn apart(a: Mv, b: Mv) -> bool {
+    let x = a.x.to_i32() - b.x.to_i32()
+    let y = a.y.to_i32() - b.y.to_i32()
+    x >= 4 || x <= -4 || y >= 4 || y <= -4
+}
+
+/// Filters four luma pixels along an edge. `k` steps across it and `j` along it.
+@overflow(wrap)
+priv fn luma_edge(mut p: [u8], at: u64, k: u64, j: u64, bs: u32, qp: u64) {
+    let alpha = ALPHA[qp].to_i32()
+    let beta = BETA[qp].to_i32()
+    let tc0 = if bs < 4 { TC0[qp * 4 + bs.to_u64()].to_i32() } else { 0 }
+    for n in 0..4u64 {
+        let i = at + n * j
+        let p0 = p[i - k].to_i32()
+        let q0 = p[i].to_i32()
+        let p1 = p[i - 2 * k].to_i32()
+        let q1 = p[i + k].to_i32()
+        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta { continue }
+        let p2 = p[i - 3 * k].to_i32()
+        let q2 = p[i + 2 * k].to_i32()
+        let pin = (p2 - p0).abs() < beta
+        let qin = (q2 - q0).abs() < beta
+        if bs < 4 {
+            let tc = tc0 + (if pin { 1 } else { 0 }) + (if qin { 1i32 } else { 0 })
+            let d = std.num.clamp((q0 - p0) * 4 + (p1 - q1) + 4 >> 3, -tc, tc)
+            p[i - k] = byte(p0 + d)
+            p[i] = byte(q0 - d)
+            if pin { p[i - 2 * k] = (p1 + std.num.clamp(p2 + (p0 + q0 + 1 >> 1) - 2 * p1 >> 1, -tc0, tc0)).to_u8() }
+            if qin { p[i + k] = (q1 + std.num.clamp(q2 + (p0 + q0 + 1 >> 1) - 2 * q1 >> 1, -tc0, tc0)).to_u8() }
+        } else {
+            let close = (p0 - q0).abs() < (alpha >> 2) + 2
+            if close && pin {
+                let p3 = p[i - 4 * k].to_i32()
+                p[i - k] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4 >> 3).to_u8()
+                p[i - 2 * k] = (p2 + p1 + p0 + q0 + 2 >> 2).to_u8()
+                p[i - 3 * k] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4 >> 3).to_u8()
+            } else { p[i - k] = (2 * p1 + p0 + q1 + 2 >> 2).to_u8() }
+            if close && qin {
+                let q3 = p[i + 3 * k].to_i32()
+                p[i] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4 >> 3).to_u8()
+                p[i + k] = (p0 + q0 + q1 + q2 + 2 >> 2).to_u8()
+                p[i + 2 * k] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4 >> 3).to_u8()
+            } else { p[i] = (2 * q1 + q0 + p1 + 2 >> 2).to_u8() }
+        }
+    }
+}
+
+/// Filters two chroma pixels along an edge.
+@overflow(wrap)
+priv fn chroma_edge(mut p: [u8], at: u64, k: u64, j: u64, bs: u32, qp: u64) {
+    let alpha = ALPHA[qp].to_i32()
+    let beta = BETA[qp].to_i32()
+    let tc = if bs < 4 { TC0[qp * 4 + bs.to_u64()].to_i32() + 1 } else { 0 }
+    for n in 0..2u64 {
+        let i = at + n * j
+        let p0 = p[i - k].to_i32()
+        let q0 = p[i].to_i32()
+        let p1 = p[i - 2 * k].to_i32()
+        let q1 = p[i + k].to_i32()
+        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta { continue }
+        if bs < 4 {
+            let d = std.num.clamp((q0 - p0) * 4 + (p1 - q1) + 4 >> 3, -tc, tc)
+            p[i - k] = byte(p0 + d)
+            p[i] = byte(q0 - d)
+        } else {
+            p[i - k] = (2 * p1 + p0 + q1 + 2 >> 2).to_u8()
+            p[i] = (2 * q1 + q0 + p1 + 2 >> 2).to_u8()
+        }
+    }
+}
+
+@inline
+priv fn is_intra(k: Kind) -> bool { k == .Intra4 || k == .Intra16 }
+
+@overflow(wrap)
+pub fn deblock(mut p: Pic, g: Grid) {
+    let s = p.s
+    for my in 0..g.mbh { for mx in 0..g.mbw {
+        let m = g.m(mx, my)
+        let here = is_intra(g.kind[m])
+        let b = g.b(mx, my)
+        let y = p.y0() + my * 16 * s + mx * 16
+        let c = p.c0() + my * 8 * (s / 2) + mx * 8
+        let still = g.kind[m] == .Skip
+        for way in 0..2u64 {
+            let other = if way == 0 { m - 1 } else { m - g.ms }
+            let back = if way == 0 { 1 } else { g.bs }
+            let along = if way == 0 { g.bs } else { 1 }
+            for e in 0..4u64 {
+                if e == 0 && (if way == 0 { mx == 0 } else { my == 0 }) { continue }
+                if e % 2 == 1 && g.t8[m] { continue }
+                // Inside a skipped macroblock only direct prediction can move the parts apart, and by quarters.
+                if still && e % 2 == 1 { continue }
+                let there = e == 0 && is_intra(g.kind[other])
+                let qa = g.qp[m].to_i32()
+                let qb = if e == 0 { g.qp[other].to_i32() } else { qa }
+                let qp = (qa + qb + 1 >> 1).to_u64()
+                let qc = (CHROMA_QP[qa.to_u64()].to_i32() + CHROMA_QP[qb.to_u64()].to_i32() + 1 >> 1).to_u64()
+                if ALPHA[qp] == 0 && ALPHA[qc] == 0 { continue }
+                for i in 0..4u64 {
+                    let at = b + e * back + i * along
+                    let bs: u32 = if here || there { if e == 0 { 4 } else { 3 } } else { strength(g, at, at - back) }
+                    if bs == 0 { continue }
+                    if way == 0 {
+                        luma_edge(mut p.y, y + e * 4 + i * 4 * s, 1, s, bs, qp)
+                        if e % 2 == 0 {
+                            chroma_edge(mut p.u, c + e * 2 + i * 2 * (s / 2), 1, s / 2, bs, qc)
+                            chroma_edge(mut p.v, c + e * 2 + i * 2 * (s / 2), 1, s / 2, bs, qc)
+                        }
+                    } else {
+                        luma_edge(mut p.y, y + e * 4 * s + i * 4, s, 1, bs, qp)
+                        if e % 2 == 0 {
+                            chroma_edge(mut p.u, c + e * 2 * (s / 2) + i * 2, s / 2, 1, bs, qc)
+                            chroma_edge(mut p.v, c + e * 2 * (s / 2) + i * 2, s / 2, 1, bs, qc)
+                        }
+                    }
+                }
+            }
+        }
+    } }
+}

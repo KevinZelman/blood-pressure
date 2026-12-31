@@ -1,0 +1,155 @@
+/// Prediction from pixels already coded in the same picture (clause 8.3).
+namespace webready
+
+/// Which neighbours a block may read.
+@derive(Copy)
+pub struct Near { left: bool, top: bool, corner: bool, right: bool }
+
+/// Whether 4x4 mode `m` can be used here.
+pub fn can4(m: u64, n: Near) -> bool {
+    match m {
+        0 => n.top
+        1 => n.left
+        2 => true
+        3 => n.top
+        7 => n.top
+        8 => n.left
+        _ => n.left && n.top && n.corner
+    }
+}
+
+/// Predicts a 4x4 block at `at` of `rec` into `out`, 4 wide.
+@overflow(wrap)
+pub fn predict4(rec: [u8], at: u64, s: u64, m: u64, n: Near) -> [u8; 16] {
+    let o: [u8; 16] = [0; 16]
+    // t[0] is the corner, then the row above; l[0] is the corner, then the column to the left.
+    let t: [u32; 9] = [128; 9]
+    let l: [u32; 5] = [128; 5]
+    if n.top {
+        for i in 0..4u64 { t[i + 1] = rec[at - s + i].to_u32() }
+        for i in 4..8u64 { t[i + 1] = if n.right { rec[at - s + i].to_u32() } else { t[4] } }
+    }
+    if n.left { for i in 0..4u64 { l[i + 1] = rec[at + i * s - 1].to_u32() } }
+    if n.corner { t[0] = rec[at - s - 1].to_u32(); l[0] = t[0] }
+    match m {
+        0 => { for i in 0..16u64 { o[i] = t[i % 4 + 1].to_u8() } }
+        1 => { for i in 0..16u64 { o[i] = l[i / 4 + 1].to_u8() } }
+        2 => {
+            let a = t[1] + t[2] + t[3] + t[4]
+            let b = l[1] + l[2] + l[3] + l[4]
+            let v: u32 = if n.top && n.left { a + b + 4 >> 3 } else if n.top { a + 2 >> 2 } else if n.left { b + 2 >> 2 } else { 128 }
+            for i in 0..16u64 { o[i] = v.to_u8() }
+        }
+        3 => {
+            for y in 0..4u64 { for x in 0..4u64 {
+                let i = x + y + 1
+                o[y * 4 + x] = (if i == 7 { t[7] + 3 * t[8] + 2 >> 2 } else { t[i] + 2 * t[i + 1] + t[i + 2] + 2 >> 2 }).to_u8()
+            } }
+        }
+        7 => {
+            for y in 0..4u64 { for x in 0..4u64 {
+                let i = x + y / 2 + 1
+                o[y * 4 + x] = (if y % 2 == 0 { t[i] + t[i + 1] + 1 >> 1 } else { t[i] + 2 * t[i + 1] + t[i + 2] + 2 >> 2 }).to_u8()
+            } }
+        }
+        8 => {
+            for y in 0..4u64 { for x in 0..4u64 {
+                let z = x + 2 * y
+                let i = y + x / 2 + 1
+                o[y * 4 + x] = (if z > 5 { l[4] } else if z == 5 { l[3] + 3 * l[4] + 2 >> 2 } else if z % 2 == 0 { l[i] + l[i + 1] + 1 >> 1 } else { l[i] + 2 * l[i + 1] + l[i + 2] + 2 >> 2 }).to_u8()
+            } }
+        }
+        _ => {
+            // The three modes that cross the corner read one line: up the left side, then along the top.
+            let e = [l[4], l[3], l[2], l[1], l[0], t[1], t[2], t[3], t[4]]
+            for y in 0..4u64 { for x in 0..4u64 {
+                let v: u32 = match m {
+                    4 => { let i = 4 + x - y; e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2 }
+                    5 => {
+                        let z = 2 * x.to_i32() - y.to_i32()
+                        if z == -1 { l[1] + 2 * l[0] + t[1] + 2 >> 2 }
+                        else if z < -1 { let i = 4 - y + 1; e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2 }
+                        else { let i = 4 + x - y / 2; if z % 2 == 0 { e[i] + e[i + 1] + 1 >> 1 } else { e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2 } }
+                    }
+                    _ => {
+                        let z = 2 * y.to_i32() - x.to_i32()
+                        if z == -1 { l[1] + 2 * l[0] + t[1] + 2 >> 2 }
+                        else if z < -1 { let i = 4 + x - 1; e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2 }
+                        else { let i = 4 - y + x / 2; if z % 2 == 0 { e[i] + e[i - 1] + 1 >> 1 } else { e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2 } }
+                    }
+                }
+                o[y * 4 + x] = v.to_u8()
+            } }
+        }
+    }
+    o
+}
+
+/// Whether a 16x16 luma mode (0 vertical, 1 horizontal, 2 DC, 3 plane) can be used.
+pub fn can16(m: u64, n: Near) -> bool {
+    match m { 0 => n.top, 1 => n.left, 2 => true, _ => n.top && n.left && n.corner }
+}
+
+@overflow(wrap)
+priv fn plane(rec: [u8], at: u64, s: u64, size: u64, mut out: [u8]) {
+    let half = size / 2
+    let h: i32 = 0
+    let v: i32 = 0
+    for i in 1..=half {
+        let k = i.to_i32()
+        h += k * (rec[at - s + half - 1 + i].to_i32() - rec[at - s + half - 1 - i].to_i32())
+        v += k * (rec[at + (half - 1 + i) * s - 1].to_i32() - rec[at + half * s - (i + 1) * s - 1].to_i32())
+    }
+    let b = if size == 16 { 5 * h + 32 >> 6 } else { 34 * h + 32 >> 6 }
+    let c = if size == 16 { 5 * v + 32 >> 6 } else { 34 * v + 32 >> 6 }
+    let a = 16 * (rec[at + (size - 1) * s - 1].to_i32() + rec[at - s + size - 1].to_i32())
+    let mid = half.to_i32() - 1
+    for y in 0..size { for x in 0..size {
+        out[y * size + x] = byte(a + b * (x.to_i32() - mid) + c * (y.to_i32() - mid) + 16 >> 5)
+    } }
+}
+
+@overflow(wrap)
+pub fn predict16(rec: [u8], at: u64, s: u64, m: u64, n: Near, mut out: [u8]) {
+    match m {
+        0 => { for y in 0..16u64 { let _ = std.slice.copy_bytes(mut out[y * 16..y * 16 + 16], rec[at - s..at - s + 16]) } }
+        1 => { for y in 0..16u64 { let v = rec[at + y * s - 1]; for x in 0..16u64 { out[y * 16 + x] = v } } }
+        2 => {
+            let a: u32 = 0
+            let b: u32 = 0
+            if n.top { for i in 0..16u64 { a += rec[at - s + i].to_u32() } }
+            if n.left { for i in 0..16u64 { b += rec[at + i * s - 1].to_u32() } }
+            let v: u32 = if n.top && n.left { a + b + 16 >> 5 } else if n.top { a + 8 >> 4 } else if n.left { b + 8 >> 4 } else { 128 }
+            for i in 0..256u64 { out[i] = v.to_u8() }
+        }
+        _ => plane(rec, at, s, 16, mut out)
+    }
+}
+
+/// Whether a chroma mode (0 DC, 1 horizontal, 2 vertical, 3 plane) can be used.
+pub fn can_chroma(m: u64, n: Near) -> bool {
+    match m { 0 => true, 1 => n.left, 2 => n.top, _ => n.top && n.left && n.corner }
+}
+
+@overflow(wrap)
+pub fn predict_chroma(rec: [u8], at: u64, s: u64, m: u64, n: Near, mut out: [u8]) {
+    match m {
+        0 => {
+            for b in 0..4u64 {
+                let bx = b % 2 * 4
+                let by = b / 2 * 4
+                let t: u32 = 0
+                let l: u32 = 0
+                if n.top { for i in 0..4u64 { t += rec[at - s + bx + i].to_u32() } }
+                if n.left { for i in 0..4u64 { l += rec[at + (by + i) * s - 1].to_u32() } }
+                // The corner blocks off the diagonal look one way first.
+                let v: u32 = if b == 1 && n.top { t + 2 >> 2 } else if b == 2 && n.left { l + 2 >> 2 }
+                    else if n.top && n.left { t + l + 4 >> 3 } else if n.top { t + 2 >> 2 } else if n.left { l + 2 >> 2 } else { 128 }
+                for y in by..by + 4 { for x in bx..bx + 4 { out[y * 8 + x] = v.to_u8() } }
+            }
+        }
+        1 => { for i in 0..64u64 { out[i] = rec[at + i / 8 * s - 1] } }
+        2 => { for i in 0..64u64 { out[i] = rec[at - s + i % 8] } }
+        _ => plane(rec, at, s, 8, mut out)
+    }
+}

@@ -1,0 +1,596 @@
+/// Encoding one picture: choosing how to code each macroblock, and coding it.
+namespace webready
+
+/// A picture to encode, extended to whole macroblocks.
+pub struct Src { s: u64, y: Vec<u8>, u: Vec<u8>, v: Vec<u8> }
+
+/// Reads a planar 4:2:0 frame of `w` by `h`.
+pub fn Src.of(raw: [u8], w: u64, h: u64, mbw: u64, mbh: u64) -> Src {
+    let s = mbw * 16
+    Src { s, y: widen(raw, 0, w, h, s, mbh * 16), u: widen(raw, w * h, w / 2, h / 2, s / 2, mbh * 8), v: widen(raw, w * h + w * h / 4, w / 2, h / 2, s / 2, mbh * 8) }
+}
+
+priv fn widen(raw: [u8], from: u64, w: u64, h: u64, s: u64, rows: u64) -> Vec<u8> {
+    let out = Vec.filled(s * rows, 0u8)
+    for y in 0..rows {
+        let r = from + std.num.min(y, h - 1) * w
+        let _ = std.slice.copy_bytes(mut out[y * s..y * s + w], raw[r..r + w])
+        let edge = raw[r + w - 1]
+        for x in w..s { out[y * s + x] = edge }
+    }
+    out
+}
+
+/// What stays the same over a picture.
+@derive(Copy)
+pub struct Plan {
+    slice: Slice
+    qp: i32
+    /// The price of a bit: in squared error, and in SATD times 16.
+    lambda: f64
+    price: u32
+    intra: Quant, inter: Quant, intra_c: Quant, inter_c: Quant
+}
+
+pub fn Plan.of(slice: Slice, qp: i32) -> Plan {
+    let qc = CHROMA_QP[qp.to_u64()].to_i32()
+    let step = (qp - 12).to_f64()
+    Plan {
+        slice, qp
+        lambda: 0.85 * std.f64.pow(2.0, step / 3.0) * (if slice == .B { 1.2 } else { 1.0 })
+        price: std.num.max((std.f64.pow(2.0, step / 6.0) * 16.0).to_u32(), 1)
+        intra: Quant.of(qp, 24), inter: Quant.of(qp, 13), intra_c: Quant.of(qc, 24), inter_c: Quant.of(qc, 13)
+    }
+}
+
+/// A way of coding a macroblock, worked out in full.
+pub struct Try {
+    mb: Mb = Mb {}
+    y: [u8; 256] = [0; 256]
+    u: [u8; 64] = [0; 64]
+    v: [u8; 64] = [0; 64]
+    cost: f64 = 1.0e30
+}
+
+/// A prediction for a whole macroblock.
+pub struct Pred { y: [u8; 256] = [0; 256], u: [u8; 64] = [0; 64], v: [u8; 64] = [0; 64] }
+
+/// Where the current macroblock is.
+@derive(Copy)
+pub struct Spot { mx: u64, my: u64, sy: u64, sc: u64, ry: u64, rc: u64 }
+
+priv const LONE4: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const LONE8: [u8; 64] = [
+    3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// How much a block's levels are worth keeping. Scattered ones cost more bits than they save error.
+priv fn worth(l: [i16], first: u64) -> u32 {
+    let sum: u32 = 0
+    let i = l.len()
+    while i > first {
+        i -= 1
+        if l[i] == 0 { continue }
+        if l[i] > 1 || l[i] < -1 { return 9 }
+        let run: u64 = 0
+        while i > first + run && l[i - 1 - run] == 0 { run += 1 }
+        sum += if l.len() == 64 { LONE8[run].to_u32() } else { LONE4[run].to_u32() }
+    }
+    sum
+}
+
+/// Codes the luma residual of an inter macroblock, 8x8 or 4x4.
+priv fn code_luma(src: Src, at: u64, p: Pred, q: Quant, t8: bool, mut t: Try) {
+    t.y = p.y
+    t.mb.t8 = t8
+    t.mb.cbp = 0
+    t.mb.n = [0; 16]
+    let all: u32 = 0
+    for k in 0..4u64 {
+        let bx = k % 2 * 8
+        let by = k / 2 * 8
+        let sum: u32 = 0
+        if t8 {
+            let n = quant8(dct8(src.y, at + by * src.s + bx, src.s, p.y, by * 16 + bx, 16), q, mut t.mb.luma[k * 64..k * 64 + 64])
+            for i in 0..4u64 { t.mb.n[k * 4 + i] = n.to_u8() }
+            if n > 0 { sum = worth(t.mb.luma[k * 64..k * 64 + 64], 0) }
+        } else {
+            for i in 0..4u64 {
+                let x = bx + i % 2 * 4
+                let y = by + i / 2 * 4
+                let b = (k * 4 + i) * 16
+                let n = quant4(dct4(src.y, at + y * src.s + x, src.s, p.y, y * 16 + x, 16), q, 0, mut t.mb.luma[b..b + 16])
+                t.mb.n[k * 4 + i] = n.to_u8()
+                if n > 0 { sum += worth(t.mb.luma[b..b + 16], 0) }
+            }
+        }
+        if sum >= 4 { t.mb.cbp |= 1u32 << k.to_u32() } else { for i in 0..4u64 { t.mb.n[k * 4 + i] = 0 } }
+        all += sum
+    }
+    if all < 6 { t.mb.cbp = 0; t.mb.n = [0; 16] }
+    if t.mb.cbp == 0 { t.mb.t8 = false; return }
+    for k in 0..4u64 {
+        if t.mb.cbp >> k.to_u32() & 1 == 0 { continue }
+        let bx = k % 2 * 8
+        let by = k / 2 * 8
+        if t8 { add8(scale8(t.mb.luma[k * 64..k * 64 + 64], q), mut t.y, by * 16 + bx, 16); continue }
+        for i in 0..4u64 {
+            let b = (k * 4 + i) * 16
+            if t.mb.n[k * 4 + i] != 0 { add4(scale4(t.mb.luma[b..b + 16], q, 0), mut t.y, (by + i / 2 * 4) * 16 + bx + i % 2 * 4, 16) }
+        }
+    }
+}
+
+priv fn code_chroma(src: Src, at: u64, p: Pred, q: Quant, intra: bool, mut t: Try) {
+    t.u = p.u
+    t.v = p.v
+    t.mb.nc = [0; 8]
+    t.mb.nd[1] = 0
+    t.mb.nd[2] = 0
+    let s = src.s / 2
+    let any_ac = false
+    for c in 0..2u64 {
+        let dc: [i32; 4] = [0; 4]
+        let sum: u32 = 0
+        for k in 0..4u64 {
+            let x = k % 2 * 4
+            let y = k / 2 * 4
+            let d = if c == 0 { dct4(src.u, at + y * s + x, s, p.u, y * 8 + x, 8) } else { dct4(src.v, at + y * s + x, s, p.v, y * 8 + x, 8) }
+            dc[k] = d[0]
+            let b = (c * 4 + k) * 16
+            let n = quant4(d, q, 1, mut t.mb.cac[b..b + 16])
+            t.mb.nc[c * 4 + k] = n.to_u8()
+            if n > 0 { sum += worth(t.mb.cac[b..b + 16], 1) }
+        }
+        if !intra && sum < 7 { for k in 0..4u64 { t.mb.nc[c * 4 + k] = 0 } }
+        for k in 0..4u64 { if t.mb.nc[c * 4 + k] != 0 { any_ac = true } }
+        t.mb.nd[1 + c] = quant_dc2(dc, q, mut t.mb.cdc[c * 4..c * 4 + 4]).to_u8()
+    }
+    t.mb.cbpc = if any_ac { 2 } else if t.mb.nd[1] != 0 || t.mb.nd[2] != 0 { 1 } else { 0 }
+    if t.mb.cbpc == 0 { return }
+    for c in 0..2u64 {
+        let dc: [i32; 4] = if t.mb.nd[1 + c] != 0 { scale_dc2(t.mb.cdc[c * 4..c * 4 + 4], q) } else { [0; 4] }
+        for k in 0..4u64 {
+            let b = (c * 4 + k) * 16
+            let has = t.mb.nc[c * 4 + k] != 0
+            if !has && dc[k] == 0 { continue }
+            let l: [i32; 16] = if has { scale4(t.mb.cac[b..b + 16], q, 1) } else { [0; 16] }
+            l[0] = dc[k]
+            let o = k / 2 * 4 * 8 + k % 2 * 4
+            if c == 0 { add4(l, mut t.u, o, 8) } else { add4(l, mut t.v, o, 8) }
+        }
+    }
+}
+
+/// Codes luma as one 16x16 prediction, whose 16 DCs get a transform of their own.
+priv fn code_luma16(src: Src, at: u64, p: Pred, q: Quant, mut t: Try) {
+    t.y = p.y
+    let dc: [i32; 16] = [0; 16]
+    let any = false
+    for k in 0..16u64 {
+        let x = BLOCK_X[k].to_u64()
+        let y = BLOCK_Y[k].to_u64()
+        let d = dct4(src.y, at + y * 4 * src.s + x * 4, src.s, p.y, y * 64 + x * 4, 16)
+        dc[y * 4 + x] = d[0]
+        let n = quant4(d, q, 1, mut t.mb.luma[k * 16..k * 16 + 16])
+        t.mb.n[k] = n.to_u8()
+        if n > 0 { any = true }
+    }
+    t.mb.cbp = if any { 15 } else { 0 }
+    t.mb.nd[0] = quant_dc16(dc, q, mut t.mb.dc).to_u8()
+    let back = scale_dc16(t.mb.dc, q)
+    for k in 0..16u64 {
+        let x = BLOCK_X[k].to_u64()
+        let y = BLOCK_Y[k].to_u64()
+        let c: [i32; 16] = if t.mb.n[k] != 0 { scale4(t.mb.luma[k * 16..k * 16 + 16], q, 1) } else { [0; 16] }
+        c[0] = back[y * 4 + x]
+        add4(c, mut t.y, y * 64 + x * 4, 16)
+    }
+}
+
+/// Half the sum of absolute transformed differences of one 4x4 block.
+@overflow(wrap)
+priv fn satd4(a: [u8], a0: u64, sa: u64, b: [u8; 16]) -> u32 {
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4u64 {
+        let p: [u8] = a[a0 + y * sa..a0 + y * sa + 4]
+        let d0 = p[0].to_i32() - b[y * 4].to_i32()
+        let d1 = p[1].to_i32() - b[y * 4 + 1].to_i32()
+        let d2 = p[2].to_i32() - b[y * 4 + 2].to_i32()
+        let d3 = p[3].to_i32() - b[y * 4 + 3].to_i32()
+        let e = d0 + d1; let f = d0 - d1; let g = d2 + d3; let h = d2 - d3
+        t[y * 4] = e + g; t[y * 4 + 1] = f + h; t[y * 4 + 2] = e - g; t[y * 4 + 3] = f - h
+    }
+    let sum: i32 = 0
+    for x in 0..4u64 {
+        let e = t[x] + t[4 + x]; let f = t[x] - t[4 + x]; let g = t[8 + x] + t[12 + x]; let h = t[8 + x] - t[12 + x]
+        sum += (e + g).abs() + (f + h).abs() + (e - g).abs() + (f - h).abs()
+    }
+    (sum >> 1).to_u32()
+}
+
+/// Chooses and codes sixteen 4x4 predictions, each reading the ones before it. `rec` holds them on the way.
+/// Gives up and answers false once the estimate passes `limit`.
+priv fn code_luma4(src: Src, at: u64, mut rec: Pic, spot: Spot, g: Grid, near: Near, plan: Plan, limit: u32, mut t: Try) -> bool {
+    let q = plan.intra
+    let sum: u32 = 0
+    t.mb.cbp = 0
+    let b0 = g.b(spot.mx, spot.my)
+    for k in 0..16u64 {
+        let x = BLOCK_X[k].to_u64()
+        let y = BLOCK_Y[k].to_u64()
+        let n = Near {
+            left: x > 0 || near.left, top: y > 0 || near.top
+            corner: if x > 0 && y > 0 { true } else if x > 0 { near.top } else if y > 0 { near.left } else { near.corner }
+            right: match k { 3 => false, 7 => false, 11 => false, 13 => false, 15 => false, 5 => near.right, _ => y > 0 || near.top }
+        }
+        let i = b0 + y * g.bs + x
+        let ma: i8 = if x > 0 { t.mb.mode4[KTH[y * 4 + x - 1].to_u64()].to_i8() } else { g.mode4[i - 1] }
+        let mb: i8 = if y > 0 { t.mb.mode4[KTH[(y - 1) * 4 + x].to_u64()].to_i8() } else { g.mode4[i - g.bs] }
+        // A neighbour that is outside the picture counts as outside even where the grid kept an old mode.
+        let guess = if (x == 0 && !near.left) || (y == 0 && !near.top) { 2 } else { guess_mode(ma, mb).to_u64() }
+        let r = spot.ry + y * 4 * rec.s + x * 4
+        let a = at + y * 4 * src.s + x * 4
+        let best = std.u32.MAX
+        let pick: u64 = 2
+        let keep: [u8; 16] = [0; 16]
+        for m in 0..9u64 {
+            if !can4(m, n) { continue }
+            let p = predict4(rec.y, r, rec.s, m, n)
+            let c = satd4(src.y, a, src.s, p) + (if m == guess { 1 } else { 4 }) * plan.price / 16
+            if c < best { best = c; pick = m; keep = p }
+        }
+        sum += best
+        if sum > limit { return false }
+        t.mb.mode4[k] = pick.to_u8()
+        let c = quant4(dct4(src.y, a, src.s, keep, 0, 4), q, 0, mut t.mb.luma[k * 16..k * 16 + 16])
+        t.mb.n[k] = c.to_u8()
+        for j in 0..4u64 { for l in 0..4u64 { rec.y[r + j * rec.s + l] = keep[j * 4 + l] } }
+        if c != 0 {
+            t.mb.cbp |= 1u32 << (k / 4).to_u32()
+            add4(scale4(t.mb.luma[k * 16..k * 16 + 16], q, 0), mut rec.y, r, rec.s)
+        }
+    }
+    for y in 0..16u64 { let r = spot.ry + y * rec.s; let _ = std.slice.copy_bytes(mut t.y[y * 16..y * 16 + 16], rec.y[r..r + 16]) }
+    true
+}
+
+/// The coding order of the 4x4 block at each raster place.
+priv const KTH: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+@inline
+priv fn error_of(src: Src, spot: Spot, t: Try) -> u32 {
+    ssd(src.y, spot.sy, src.s, t.y, 0, 16, 16, 16) + ssd(src.u, spot.sc, src.s / 2, t.u, 0, 8, 8, 8) + ssd(src.v, spot.sc, src.s / 2, t.v, 0, 8, 8, 8)
+}
+
+/// The writer's place in the stream.
+pub struct Pen { c: Cabac, probe: Cabac, last_qp: i32, last_delta: i32 }
+
+/// Prices a finished try: its squared error, and its bits as the coder would really spend them now.
+priv fn price(mut pen: Pen, mut g: Grid, src: Src, spot: Spot, plan: Plan, mut t: Try) {
+    g.put(spot.mx, spot.my, t.mb)
+    pen.probe.st = pen.c.st
+    pen.probe.cost = 0
+    let a = pen.last_qp
+    let b = pen.last_delta
+    write_mb(mut pen.probe, mut g, spot.mx, spot.my, t.mb, plan.slice, mut a, mut b)
+    t.cost = error_of(src, spot, t).to_f64() + plan.lambda * pen.probe.cost.to_f64() / 256.0
+}
+
+priv fn keep(mut best: Try, mut t: Try) { if t.cost < best.cost { std.mem.swap(mut best, mut t) } }
+
+/// Builds the prediction that `mb` asks for.
+priv fn predict_inter(mb: Mb, past: Pic, next: Pic, px: i32, py: i32, mut p: Pred) {
+    let whole = mb.cut == .Whole && !mb.direct[1]
+    let size: u64 = if whole { 16 } else { 8 }
+    let half = size / 2
+    for q in 0..(if whole { 1u64 } else { 4 }) {
+        let x = px + (q % 2 * 8).to_i32()
+        let y = py + (q / 2 * 8).to_i32()
+        let o = q / 2 * 128 + q % 2 * 8
+        let oc = q / 2 * 32 + q % 2 * 4
+        let s = past.s / 2
+        let first = mb.use0[q]
+        if first { one_way(past, mb.mv0[q], x, y, mut p, o, oc, size) }
+        if !mb.use1[q] { continue }
+        if !first { one_way(next, mb.mv1[q], x, y, mut p, o, oc, size); continue }
+        let t = Pred {}
+        one_way(next, mb.mv1[q], x, y, mut t, o, oc, size)
+        mean_with(t.y, mut p.y, o, 16, size, size)
+        mean_with(t.u, mut p.u, oc, 8, half, half)
+        mean_with(t.v, mut p.v, oc, 8, half, half)
+        let _ = s
+    }
+}
+
+@overflow(wrap)
+priv fn mean_with(a: [u8], mut b: [u8], o: u64, stride: u64, w: u64, h: u64) {
+    for y in 0..h { for i in o + y * stride..o + y * stride + w { b[i] = (a[i].to_u32() + b[i].to_u32() + 1 >> 1).to_u8() } }
+}
+
+@overflow(wrap)
+priv fn one_way(r: Pic, mv: Mv, x: i32, y: i32, mut p: Pred, o: u64, oc: u64, size: u64) {
+    luma_at(r, x * 4 + mv.x.to_i32(), y * 4 + mv.y.to_i32(), mut p.y, o, size, size)
+    chroma_at(r.u, r.c0(), r.s / 2, x * 4 + mv.x.to_i32(), y * 4 + mv.y.to_i32(), mut p.u, oc, size / 2, size / 2)
+    chroma_at(r.v, r.c0(), r.s / 2, x * 4 + mv.x.to_i32(), y * 4 + mv.y.to_i32(), mut p.v, oc, size / 2, size / 2)
+}
+
+/// Whether a vector for the whole macroblock stays inside the padding.
+@inline
+priv fn inside(p: Pic, px: i32, py: i32, m: Mv) -> bool {
+    let room = PAD.to_i32() - 24
+    let x = px + (m.x.to_i32() >> 2)
+    let y = py + (m.y.to_i32() >> 2)
+    x >= -room && y >= -room && x + 16 <= p.w.to_i32() + room && y + 16 <= p.h.to_i32() + room
+}
+
+/// Spatial direct prediction (clause 8.4.1.2.2): each list follows its neighbours, and stands still where the
+/// block in the next picture did.
+priv fn direct_mb(g: Grid, at: u64, next: Pic, mut mb: Mb) {
+    let a = at - 1
+    let b = at - g.bs
+    let c = if g.ref0[at - g.bs + 4] != NOWHERE { at - g.bs + 4 } else { at - g.bs - 1 }
+    let r0 = g.ref0[a] == 0 || g.ref0[b] == 0 || g.ref0[c] == 0
+    let r1 = g.ref1[a] == 0 || g.ref1[b] == 0 || g.ref1[c] == 0
+    let none = !r0 && !r1
+    let m0 = if r0 { predict_mv(g.ref0, g.mv0, g.bs, at, 4, true, .Whole, false) } else { Mv {} }
+    let m1 = if r1 { predict_mv(g.ref1, g.mv1, g.bs, at, 4, true, .Whole, false) } else { Mv {} }
+    for q in 0..4u64 {
+        let i = at + q / 2 * 3 * g.bs + q % 2 * 3
+        let still = next.refs[i] >= 0 && next.mv[i].x >= -1 && next.mv[i].x <= 1 && next.mv[i].y >= -1 && next.mv[i].y <= 1
+        mb.direct[q] = true
+        mb.use0[q] = r0 || none
+        mb.use1[q] = r1 || none
+        mb.mv0[q] = if still { Mv {} } else { m0 }
+        mb.mv1[q] = if still { Mv {} } else { m1 }
+    }
+}
+
+/// Copies the motion of `from` into a fresh try.
+priv fn motion_of(from: Mb, kind: Kind, qp: i32) -> Try {
+    Try { mb: Mb { kind, qp, cut: from.cut, use0: from.use0, use1: from.use1, direct: from.direct, mv0: from.mv0, mv1: from.mv1 } }
+}
+
+/// The best motion found for a macroblock, by estimated cost.
+pub struct Moves { mb: Mb = Mb {}, cost: u32 = std.u32.MAX }
+
+priv fn consider(mut best: Moves, mb: Mb, cost: u32) { if cost < best.cost { best.cost = cost; best.mb = mb.clone() } }
+
+/// Searches one part, starting from its neighbours and what is already known.
+priv fn part(g: Grid, list: u64, r: Pic, src: Src, plan: Plan, at: u64, px: i32, py: i32, q: u64, w: u64, h: u64, cut: Cut, second: bool, hints: [Mv]) -> Found {
+    let i = at + q / 2 * 2 * g.bs + q % 2 * 2
+    let corner = !(cut == .Quarters && q == 3) && !(cut == .Rows && second)
+    let guess = if list == 0 { predict_mv(g.ref0, g.mv0, g.bs, i, w / 4, corner, cut, second) } else { predict_mv(g.ref1, g.mv1, g.bs, i, w / 4, corner, cut, second) }
+    let starts: [Mv; 6] = [guess; 6]
+    starts[1] = Mv {}
+    for k in 0..std.num.min(hints.len(), 4) { starts[2 + k] = hints[k] }
+    hunt(r, src, Hunt { px: px + (q % 2 * 8).to_i32(), py: py + (q / 2 * 8).to_i32(), w, h, guess, price: plan.price }, starts, cut == .Whole)
+}
+
+/// SATD of two predictions averaged, over one part.
+priv fn both_cost(past: Pic, next: Pic, src: Src, x: i32, y: i32, w: u64, h: u64, a: Mv, b: Mv) -> u32 {
+    let p: [u8; 256] = [0; 256]
+    let q: [u8; 256] = [0; 256]
+    luma_at(past, x * 4 + a.x.to_i32(), y * 4 + a.y.to_i32(), mut p, 0, w, h)
+    luma_at(next, x * 4 + b.x.to_i32(), y * 4 + b.y.to_i32(), mut q, 0, w, h)
+    mean_with(q, mut p, 0, 16, w, h)
+    satd(src.y, y.to_u64() * src.s + x.to_u64(), src.s, p, 0, 16, w, h)
+}
+
+priv fn write_part(mut g: Grid, at: u64, q: u64, w: u64, h: u64, f0: Option<Mv>, f1: Option<Mv>) {
+    let i = at + q / 2 * 2 * g.bs + q % 2 * 2
+    for y in 0..h / 4 { for x in 0..w / 4 {
+        let k = i + y * g.bs + x
+        g.ref0[k] = if f0.is_some() { 0 } else { -1 }
+        g.ref1[k] = if f1.is_some() { 0 } else { -1 }
+        g.mv0[k] = f0 ?? Mv {}
+        g.mv1[k] = f1 ?? Mv {}
+    } }
+}
+
+/// Finds motion for each part of one way of cutting, and gives the total estimate.
+priv fn try_cut(mut g: Grid, past: Pic, next: Pic, src: Src, plan: Plan, at: u64, px: i32, py: i32, cut: Cut, hint0: [Mv], hint1: [Mv], near: Mb, mut best: Moves) {
+    let mb = Mb { kind: .Inter, cut, qp: plan.qp }
+    let bits = plan.price
+    let total: u32 = match cut { .Whole => bits / 16, .Quarters => bits * 6 / 16, _ => bits * 3 / 16 }
+    let w: u64 = if cut == .Whole || cut == .Rows { 16 } else { 8 }
+    let h: u64 = if cut == .Whole || cut == .Columns { 16 } else { 8 }
+    let parts: u64 = match cut { .Whole => 1, .Quarters => 4, _ => 2 }
+    for p in 0..parts {
+        let q = if cut == .Rows { p * 2 } else { p }
+        let x = px + (q % 2 * 8).to_i32()
+        let y = py + (q / 2 * 8).to_i32()
+        let a = part(g, 0, past, src, plan, at, px, py, q, w, h, cut, p == 1, hint0)
+        let cost = a.cost
+        let f0: Option<Mv> = .Some(a.mv)
+        let f1: Option<Mv> = .None
+        let direct = false
+        if plan.slice == .B {
+            let b = part(g, 1, next, src, plan, at, px, py, q, w, h, cut, p == 1, hint1)
+            // Each vector's price is already in its cost, so the SATD alone is what the pair can improve.
+            let pa = both_cost(past, next, src, x, y, w, h, a.mv, b.mv)
+            let ta = a.cost - one_satd(past, src, x, y, w, h, a.mv)
+            let tb = b.cost - one_satd(next, src, x, y, w, h, b.mv)
+            let pair = pa + ta + tb + bits * 2 / 16
+            if b.cost < cost { cost = b.cost; f0 = .None; f1 = .Some(b.mv) }
+            if pair < cost { cost = pair; f0 = .Some(a.mv); f1 = .Some(b.mv) }
+            if cut == .Quarters {
+                let i = q
+                let d = quarter_cost(near, past, next, src, x, y, i)
+                if d <= cost {
+                    cost = d; direct = true
+                    f0 = if near.use0[i] { .Some(near.mv0[i]) } else { .None }
+                    f1 = if near.use1[i] { .Some(near.mv1[i]) } else { .None }
+                }
+            }
+        }
+        total += cost
+        if total >= best.cost { return }
+        write_part(mut g, at, q, w, h, f0, f1)
+        for k in 0..4u64 {
+            let mine = match cut { .Whole => true, .Quarters => k == q, .Rows => k / 2 == p, .Columns => k % 2 == p }
+            if !mine { continue }
+            mb.use0[k] = f0.is_some()
+            mb.use1[k] = f1.is_some()
+            mb.mv0[k] = f0 ?? Mv {}
+            mb.mv1[k] = f1 ?? Mv {}
+            mb.direct[k] = direct
+        }
+    }
+    consider(mut best, mb, total)
+}
+
+priv fn one_satd(r: Pic, src: Src, x: i32, y: i32, w: u64, h: u64, m: Mv) -> u32 {
+    let p: [u8; 256] = [0; 256]
+    luma_at(r, x * 4 + m.x.to_i32(), y * 4 + m.y.to_i32(), mut p, 0, w, h)
+    satd(src.y, y.to_u64() * src.s + x.to_u64(), src.s, p, 0, 16, w, h)
+}
+
+/// What direct prediction of quarter `q` costs. Its vectors are free.
+priv fn quarter_cost(d: Mb, past: Pic, next: Pic, src: Src, x: i32, y: i32, q: u64) -> u32 {
+    if d.use0[q] && d.use1[q] { both_cost(past, next, src, x, y, 8, 8, d.mv0[q], d.mv1[q]) }
+    else if d.use0[q] { one_satd(past, src, x, y, 8, 8, d.mv0[q]) }
+    else { one_satd(next, src, x, y, 8, 8, d.mv1[q]) }
+}
+
+/// Tries intra coding. `limit` is the estimate that it has to beat.
+priv fn try_intra(src: Src, mut rec: Pic, mut g: Grid, mut pen: Pen, spot: Spot, plan: Plan, limit: u32, mut best: Try) {
+    let near = g.near(spot.mx, spot.my)
+    let p = Pred {}
+    let t = Pred {}
+    let low = std.u32.MAX
+    let pick: u64 = 2
+    for m in 0..4u64 {
+        if !can16(m, near) { continue }
+        predict16(rec.y, spot.ry, rec.s, m, near, mut t.y)
+        let c = satd(src.y, spot.sy, src.s, t.y, 0, 16, 16, 16) + plan.price * 3 / 16
+        if c < low { low = c; pick = m; p.y = t.y }
+    }
+    // Chroma.
+    let clow = std.u32.MAX
+    let cpick: u64 = 0
+    let s = rec.s / 2
+    for m in 0..4u64 {
+        if !can_chroma(m, near) { continue }
+        predict_chroma(rec.u, spot.rc, s, m, near, mut t.u)
+        predict_chroma(rec.v, spot.rc, s, m, near, mut t.v)
+        let c = satd(src.u, spot.sc, src.s / 2, t.u, 0, 8, 8, 8) + satd(src.v, spot.sc, src.s / 2, t.v, 0, 8, 8, 8) + plan.price * (if m == 0 { 1 } else { 3 }) / 16
+        if c < clow { clow = c; cpick = m; p.u = t.u; p.v = t.v }
+    }
+    if low <= limit {
+        let a = Try { mb: Mb { kind: .Intra16, qp: plan.qp, mode16: pick, chroma: cpick } }
+        code_luma16(src, spot.sy, p, plan.intra, mut a)
+        code_chroma(src, spot.sc, p, plan.intra_c, true, mut a)
+        price(mut pen, mut g, src, spot, plan, mut a)
+        keep(mut best, mut a)
+    }
+    let b = Try { mb: Mb { kind: .Intra4, qp: plan.qp, chroma: cpick } }
+    if code_luma4(src, spot.sy, mut rec, spot, g, near, plan, std.num.min(limit, low.saturating_add(low / 4)), mut b) {
+        code_chroma(src, spot.sc, p, plan.intra_c, true, mut b)
+        price(mut pen, mut g, src, spot, plan, mut b)
+        keep(mut best, mut b)
+    }
+}
+
+/// Encodes a picture as one slice. `past` and `next` are only read where the slice type needs them.
+/// `plans` holds one plan for each qp, and `finer` moves each macroblock away from `qp`. Returns the slice data after its header.
+pub fn encode_picture(src: Src, past: Pic, next: Pic, plans: [Plan], qp: i32, finer: [i8], mut rec: Pic, mut g: Grid) -> Vec<u8> {
+    g.clear()
+    let pen = Pen { c: Cabac {}, probe: Cabac { counting: true }, last_qp: qp, last_delta: 0 }
+    pen.c.st = first_contexts(if plans[0].slice == .I { 0 } else { 1 }, qp)
+    for my in 0..g.mbh { for mx in 0..g.mbw {
+        let spot = Spot {
+            mx, my, sy: my * 16 * src.s + mx * 16, sc: my * 8 * (src.s / 2) + mx * 8
+            ry: rec.y0() + my * 16 * rec.s + mx * 16, rc: rec.c0() + my * 8 * (rec.s / 2) + mx * 8
+        }
+        let best = Try {}
+        let plan = plans[std.num.clamp(qp + finer[my * g.mbw + mx].to_i32(), 1, 51).to_u64()]
+        if plan.slice == .I { try_intra(src, mut rec, mut g, mut pen, spot, plan, std.u32.MAX, mut best) }
+        else { choose_inter(src, past, next, mut rec, mut g, mut pen, spot, plan, mut best) }
+        // With nothing coded the decoder keeps the qp of the macroblock before.
+        if best.mb.cbp == 0 && best.mb.cbpc == 0 && best.mb.kind != .Intra16 { best.mb.qp = pen.last_qp }
+        g.put(mx, my, best.mb)
+        write_mb(mut pen.c, mut g, mx, my, best.mb, plan.slice, mut pen.last_qp, mut pen.last_delta)
+        if my + 1 < g.mbh || mx + 1 < g.mbw { pen.c.go_on() }
+        for y in 0..16u64 { let r = spot.ry + y * rec.s; let _ = std.slice.copy_bytes(mut rec.y[r..r + 16], best.y[y * 16..y * 16 + 16]) }
+        for y in 0..8u64 {
+            let r = spot.rc + y * (rec.s / 2)
+            let _ = std.slice.copy_bytes(mut rec.u[r..r + 8], best.u[y * 8..y * 8 + 8])
+            let _ = std.slice.copy_bytes(mut rec.v[r..r + 8], best.v[y * 8..y * 8 + 8])
+        }
+    } }
+    pen.c.finish()
+    std.mem.take(mut pen.c.out)
+}
+
+priv fn choose_inter(src: Src, past: Pic, next: Pic, mut rec: Pic, mut g: Grid, mut pen: Pen, spot: Spot, plan: Plan, mut best: Try) {
+    let px = (spot.mx * 16).to_i32()
+    let py = (spot.my * 16).to_i32()
+    let at = g.b(spot.mx, spot.my)
+    // First, what costs nothing to say.
+    let free = Mb { kind: .Skip, qp: plan.qp }
+    if plan.slice == .P {
+        let m = g.skip_mv(spot.mx, spot.my)
+        free.use0 = [true; 4]
+        free.mv0 = [m; 4]
+    } else { direct_mb(g, at, next, mut free) }
+    let ok = true
+    for q in 0..4u64 {
+        if free.use0[q] && !inside(past, px, py, free.mv0[q]) { ok = false }
+        if free.use1[q] && !inside(next, px, py, free.mv1[q]) { ok = false }
+    }
+    let p = Pred {}
+    let coded: Try = Try {}
+    if ok {
+        predict_inter(free, past, next, px, py, mut p)
+        coded = motion_of(free, if plan.slice == .P { Kind.Inter } else { Kind.Direct }, plan.qp)
+        code_luma(src, spot.sy, p, plan.inter, true, mut coded)
+        code_chroma(src, spot.sc, p, plan.inter_c, false, mut coded)
+        let skip = motion_of(free, .Skip, pen.last_qp)
+        skip.y = p.y; skip.u = p.u; skip.v = p.v
+        if coded.mb.cbp == 0 && coded.mb.cbpc == 0 { std.mem.swap(mut best, mut skip); return }
+        price(mut pen, mut g, src, spot, plan, mut skip)
+        keep(mut best, mut skip)
+        if plan.slice == .B { price(mut pen, mut g, src, spot, plan, mut coded); keep(mut best, mut coded) }
+    }
+    // Then motion, from the largest parts to the smallest.
+    let near = free.clone()
+    let moves = Moves {}
+    let h0: [Mv; 4] = [g.mv0[at - 1], g.mv0[at - g.bs], past_hint(past, at), Mv {}]
+    let h1: [Mv; 4] = [g.mv1[at - 1], g.mv1[at - g.bs], past_hint(next, at), Mv {}]
+    try_cut(mut g, past, next, src, plan, at, px, py, .Whole, h0, h1, near, mut moves)
+    let whole = moves.mb.clone()
+    let whole_cost = moves.cost
+    if whole.use0[0] { h0[3] = whole.mv0[0] }
+    if whole.use1[0] { h1[3] = whole.mv1[0] }
+    // Splitting a block that is nearly perfect already can't pay for its vectors.
+    if whole_cost > plan.price * 3 {
+        try_cut(mut g, past, next, src, plan, at, px, py, .Quarters, h0, h1, near, mut moves)
+        try_cut(mut g, past, next, src, plan, at, px, py, .Rows, h0, h1, near, mut moves)
+        try_cut(mut g, past, next, src, plan, at, px, py, .Columns, h0, h1, near, mut moves)
+    }
+    code_moves(src, past, next, mut g, mut pen, spot, plan, moves.mb, mut best)
+    if moves.mb.cut != .Whole && whole_cost < moves.cost + moves.cost / 8 { code_moves(src, past, next, mut g, mut pen, spot, plan, whole, mut best) }
+    try_intra(src, mut rec, mut g, mut pen, spot, plan, moves.cost + moves.cost / 8, mut best)
+}
+
+@inline
+priv fn past_hint(p: Pic, at: u64) -> Mv { if p.mv.len() > at { p.mv[at] } else { Mv {} } }
+
+/// Codes one choice of motion with each transform size, and keeps the better.
+priv fn code_moves(src: Src, past: Pic, next: Pic, mut g: Grid, mut pen: Pen, spot: Spot, plan: Plan, mb: Mb, mut best: Try) {
+    let p = Pred {}
+    predict_inter(mb, past, next, (spot.mx * 16).to_i32(), (spot.my * 16).to_i32(), mut p)
+    let a = motion_of(mb, .Inter, plan.qp)
+    code_chroma(src, spot.sc, p, plan.inter_c, false, mut a)
+    let b = motion_of(mb, .Inter, plan.qp)
+    b.mb.cbpc = a.mb.cbpc; b.mb.nc = a.mb.nc; b.mb.nd = a.mb.nd; b.mb.cdc = a.mb.cdc; b.mb.cac = a.mb.cac
+    b.u = a.u; b.v = a.v
+    code_luma(src, spot.sy, p, plan.inter, true, mut a)
+    price(mut pen, mut g, src, spot, plan, mut a)
+    code_luma(src, spot.sy, p, plan.inter, false, mut b)
+    price(mut pen, mut g, src, spot, plan, mut b)
+    keep(mut best, mut a)
+    keep(mut best, mut b)
+}

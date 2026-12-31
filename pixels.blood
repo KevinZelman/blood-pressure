@@ -1,0 +1,325 @@
+/// Pixel work: pictures with half-pixel planes, block differences, and motion-compensated blocks.
+namespace webready
+
+/// Luma padding around a picture. Chroma has half of it.
+pub const PAD: u64 = 64
+
+/// A decoded picture, padded on every side so a motion vector can point past its edge.
+pub struct Pic {
+    w: u64, h: u64
+    /// Luma stride. The chroma stride is half of it.
+    s: u64
+    y: Vec<u8>, u: Vec<u8>, v: Vec<u8>
+    /// Luma half a pixel to the right, half a pixel down, and both. Empty for a picture nothing refers to.
+    right: Vec<u8> = [], down: Vec<u8> = [], both: Vec<u8> = []
+    /// Display order in its group, times two.
+    poc: i32 = 0
+    frame_num: u32 = 0
+    /// The motion it was coded with, for direct prediction: two lists, one entry for each 4x4 block.
+    mv: Vec<Mv> = []
+    refs: Vec<i8> = []
+}
+
+@derive(Copy, Eq)
+pub struct Mv { x: i16 = 0, y: i16 = 0 }
+
+pub fn Pic.blank(w: u64, h: u64) -> Pic {
+    let s = w + 2 * PAD
+    let rows = h + 2 * PAD
+    Pic { w, h, s, y: Vec.filled(s * rows, 0u8), u: Vec.filled(s * rows / 4, 0u8), v: Vec.filled(s * rows / 4, 0u8) }
+}
+
+/// Where luma pixel (0, 0) is, and where chroma pixel (0, 0) is.
+@inline pub fn Pic.y0(p: Pic) -> u64 { PAD * p.s + PAD }
+@inline pub fn Pic.c0(p: Pic) -> u64 { PAD / 2 * (p.s / 2) + PAD / 2 }
+
+priv fn stretch(mut a: Vec<u8>, s: u64, w: u64, h: u64, pad: u64) {
+    for y in pad..pad + h {
+        let row = y * s
+        let l = a[row + pad]
+        let r = a[row + pad + w - 1]
+        for x in 0..pad { a[row + x] = l; a[row + pad + w + x] = r }
+    }
+    for y in 0..pad {
+        std.slice.copy_within(mut a, y * s, pad * s, s)
+        std.slice.copy_within(mut a, (pad + h + y) * s, (pad + h - 1) * s, s)
+    }
+}
+
+/// Fills the padding, then the half-pixel planes.
+pub fn Pic.ready(mut p: Pic) {
+    let s = p.s
+    stretch(mut p.y, s, p.w, p.h, PAD)
+    stretch(mut p.u, s / 2, p.w / 2, p.h / 2, PAD / 2)
+    stretch(mut p.v, s / 2, p.w / 2, p.h / 2, PAD / 2)
+    let n = p.y.len()
+    if p.right.len() != n { p.right = Vec.filled(n, 0u8); p.down = Vec.filled(n, 0u8); p.both = Vec.filled(n, 0u8) }
+    let mid: Vec<i16> = Vec.filled(n, 0i16)
+    half_right(p.y, mut mid, mut p.right, s)
+    half_down(p.y, mut p.down, s)
+    half_both(mid, mut p.both, s)
+}
+
+@inline @overflow(wrap)
+priv fn tap(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> {
+    (a + f) - (b + e) * std.simd.i16x16.splat(5) + (c + d) * std.simd.i16x16.splat(20)
+}
+
+@inline
+priv fn wide(a: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(a, at)) }
+
+/// Clamps to a byte in each lane and stores 16 of them.
+@inline @overflow(wrap)
+priv fn narrow(v: simd<i16, 16>, mut out: [u8], at: u64) {
+    let z = std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(255))
+    let a = std.simd.i16x16.to_array(z)
+    std.simd.u8x16.store(std.simd.u8x16.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(), a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(), a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+    ]), mut out, at)
+}
+
+@overflow(wrap)
+priv fn half_right(y: [u8], mut mid: [i16], mut out: [u8], s: u64) {
+    let round = std.simd.i16x16.splat(16)
+    let five = std.simd.i16x16.splat(5)
+    let i: u64 = 2
+    while i + 19 <= y.len() {
+        let t = tap(wide(y, i - 2), wide(y, i - 1), wide(y, i), wide(y, i + 1), wide(y, i + 2), wide(y, i + 3))
+        std.simd.i16x16.store_slice(t, mut mid, i)
+        narrow((t + round) >> five, mut out, i)
+        i += 16
+    }
+    let _ = s
+}
+
+@overflow(wrap)
+priv fn half_down(y: [u8], mut out: [u8], s: u64) {
+    let round = std.simd.i16x16.splat(16)
+    let five = std.simd.i16x16.splat(5)
+    let i = 2 * s
+    while i + 3 * s + 16 <= y.len() {
+        let t = tap(wide(y, i - 2 * s), wide(y, i - s), wide(y, i), wide(y, i + s), wide(y, i + 2 * s), wide(y, i + 3 * s))
+        narrow((t + round) >> five, mut out, i)
+        i += 16
+    }
+}
+
+/// Lanes of `a` and `b` taken in turn, from the low or the high half of each 128 bits.
+@inline
+priv fn weave_low(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(x)
+    let b = std.simd.i16x16.to_array(y)
+    std.simd.i16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]])
+}
+@inline
+priv fn weave_high(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(x)
+    let b = std.simd.i16x16.to_array(y)
+    std.simd.i16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+}
+
+@overflow(wrap)
+priv fn half_both(mid: [i16], mut out: [u8], s: u64) {
+    let k0 = std.simd.i16x16.from_array([1, -5, 1, -5, 1, -5, 1, -5, 1, -5, 1, -5, 1, -5, 1, -5])
+    let k1 = std.simd.i16x16.splat(20)
+    let k2 = std.simd.i16x16.from_array([-5, 1, -5, 1, -5, 1, -5, 1, -5, 1, -5, 1, -5, 1, -5, 1])
+    let round = std.simd.i32x8.splat(512)
+    let ten = std.simd.i32x8.splat(10)
+    let i = 2 * s
+    while i + 3 * s + 16 <= mid.len() {
+        let a = std.simd.i16x16.load_slice(mid, i - 2 * s)
+        let b = std.simd.i16x16.load_slice(mid, i - s)
+        let c = std.simd.i16x16.load_slice(mid, i)
+        let d = std.simd.i16x16.load_slice(mid, i + s)
+        let e = std.simd.i16x16.load_slice(mid, i + 2 * s)
+        let f = std.simd.i16x16.load_slice(mid, i + 3 * s)
+        let lo = std.simd.i16x16.madd(weave_low(a, b), k0) + std.simd.i16x16.madd(weave_low(c, d), k1) + std.simd.i16x16.madd(weave_low(e, f), k2)
+        let hi = std.simd.i16x16.madd(weave_high(a, b), k0) + std.simd.i16x16.madd(weave_high(c, d), k1) + std.simd.i16x16.madd(weave_high(e, f), k2)
+        let l = std.simd.i32x8.to_array((lo + round) >> ten)
+        let h = std.simd.i32x8.to_array((hi + round) >> ten)
+        narrow(std.simd.i16x16.from_array([
+            l[0].to_i16(), l[1].to_i16(), l[2].to_i16(), l[3].to_i16(), h[0].to_i16(), h[1].to_i16(), h[2].to_i16(), h[3].to_i16(),
+            l[4].to_i16(), l[5].to_i16(), l[6].to_i16(), l[7].to_i16(), h[4].to_i16(), h[5].to_i16(), h[6].to_i16(), h[7].to_i16(),
+        ]), mut out, i)
+        i += 16
+    }
+}
+
+/// Sixteen bytes: a whole row of a 16-wide block, or two rows of an 8-wide one.
+@inline
+priv fn pair8(a: [u8], at: u64, s: u64) -> simd<i16, 16> {
+    let x: [u8] = a[at..at + 8]
+    let y: [u8] = a[at + s..at + s + 8]
+    std.simd.i16x16.widen_u8(std.simd.u8x16.from_array([
+        x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7],
+    ]))
+}
+
+@inline @overflow(wrap)
+priv fn size_of_lanes(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, std.simd.i16x16.splat(0) - v) }
+
+@inline
+priv fn total(v: simd<i16, 16>) -> u32 { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(v, std.simd.i16x16.splat(1))).to_u32() }
+
+/// Sum of absolute differences. `w` is 16 or 8.
+@overflow(wrap)
+pub fn sad(a: [u8], a0: u64, sa: u64, b: [u8], b0: u64, sb: u64, w: u64, h: u64) -> u32 {
+    let sum = std.simd.i16x16.splat(0)
+    if w == 16 {
+        for y in 0..h { sum = sum + size_of_lanes(wide(a, a0 + y * sa) - wide(b, b0 + y * sb)) }
+    } else {
+        for y in 0..h / 2 { sum = sum + size_of_lanes(pair8(a, a0 + 2 * y * sa, sa) - pair8(b, b0 + 2 * y * sb, sb)) }
+    }
+    total(sum)
+}
+
+/// Sum of squared differences. `w` is 16 or 8.
+@overflow(wrap)
+pub fn ssd(a: [u8], a0: u64, sa: u64, b: [u8], b0: u64, sb: u64, w: u64, h: u64) -> u32 {
+    let sum = std.simd.i32x8.splat(0)
+    if w == 16 {
+        for y in 0..h { let d = wide(a, a0 + y * sa) - wide(b, b0 + y * sb); sum = sum + std.simd.i16x16.madd(d, d) }
+    } else {
+        for y in 0..h / 2 { let d = pair8(a, a0 + 2 * y * sa, sa) - pair8(b, b0 + 2 * y * sb, sb); sum = sum + std.simd.i16x16.madd(d, d) }
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}
+
+/// Four rows of 16 lanes through 4x4 Hadamard transforms, side by side. The answer is half the usual sum.
+@inline @overflow(wrap)
+priv fn hadamard(r0: simd<i16, 16>, r1: simd<i16, 16>, r2: simd<i16, 16>, r3: simd<i16, 16>) -> simd<i16, 16> {
+    let a = r0 + r1
+    let b = r0 - r1
+    let c = r2 + r3
+    let d = r2 - r3
+    across(a + c) + across(a - c) + across(b + d) + across(b - d)
+}
+
+@inline @overflow(wrap)
+priv fn across(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = std.simd.i16x16.to_array(v)
+    let swap = std.simd.i16x16.from_array([a[1], a[0], a[3], a[2], a[5], a[4], a[7], a[6], a[9], a[8], a[11], a[10], a[13], a[12], a[15], a[14]])
+    let sign = std.simd.i16x16.from_array([1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1])
+    let t = size_of_lanes(swap + v * sign)
+    let b = std.simd.i16x16.to_array(t)
+    // |p + q| + |p - q| is twice the larger of |p| and |q|, and each pair is counted twice.
+    let far = std.simd.i16x16.from_array([b[2], b[3], b[0], b[1], b[6], b[7], b[4], b[5], b[10], b[11], b[8], b[9], b[14], b[15], b[12], b[13]])
+    std.simd.i16x16.max(t, far)
+}
+
+/// Sum of absolute transformed differences over 4x4 blocks, halved. `w` is 16 or 8.
+@overflow(wrap)
+pub fn satd(a: [u8], a0: u64, sa: u64, b: [u8], b0: u64, sb: u64, w: u64, h: u64) -> u32 {
+    let sum: u32 = 0
+    if w == 16 {
+        let y: u64 = 0
+        while y < h {
+            let p = a0 + y * sa
+            let q = b0 + y * sb
+            sum += total(hadamard(
+                wide(a, p) - wide(b, q), wide(a, p + sa) - wide(b, q + sb),
+                wide(a, p + 2 * sa) - wide(b, q + 2 * sb), wide(a, p + 3 * sa) - wide(b, q + 3 * sb),
+            ))
+            y += 4
+        }
+    } else {
+        let y: u64 = 0
+        while y < h {
+            let p = a0 + y * sa
+            let q = b0 + y * sb
+            sum += total(hadamard(
+                pair8(a, p, 4 * sa) - pair8(b, q, 4 * sb), pair8(a, p + sa, 4 * sa) - pair8(b, q + sb, 4 * sb),
+                pair8(a, p + 2 * sa, 4 * sa) - pair8(b, q + 2 * sb, 4 * sb), pair8(a, p + 3 * sa, 4 * sa) - pair8(b, q + 3 * sb, 4 * sb),
+            ))
+            y += 8
+        }
+    }
+    sum / 2
+}
+
+@inline @overflow(wrap)
+priv fn mean8(a: u64, b: u64) -> u64 { (a | b) - ((a ^ b) >> 1 & 0x7f7f_7f7f_7f7f_7f7f) }
+
+@inline
+priv fn save8(v: u64, mut out: [u8], at: u64) {
+    out[at] = (v & 255).to_u8(); out[at + 1] = (v >> 8 & 255).to_u8(); out[at + 2] = (v >> 16 & 255).to_u8(); out[at + 3] = (v >> 24 & 255).to_u8()
+    out[at + 4] = (v >> 32 & 255).to_u8(); out[at + 5] = (v >> 40 & 255).to_u8(); out[at + 6] = (v >> 48 & 255).to_u8(); out[at + 7] = (v >> 56).to_u8()
+}
+
+@overflow(wrap)
+priv fn blend(a: [u8], a0: u64, b: [u8], b0: u64, s: u64, mut out: [u8], o: u64, w: u64, h: u64) {
+    for y in 0..h {
+        let p = a0 + y * s
+        let q = b0 + y * s
+        let t = o + y * 16
+        save8(mean8(std.bytes.load_u64_le(a, p), std.bytes.load_u64_le(b, q)), mut out, t)
+        if w == 16 { save8(mean8(std.bytes.load_u64_le(a, p + 8), std.bytes.load_u64_le(b, q + 8)), mut out, t + 8) }
+    }
+}
+
+priv fn take(a: [u8], a0: u64, s: u64, mut out: [u8], o: u64, w: u64, h: u64) {
+    if w == 16 {
+        for y in 0..h { std.simd.u8x16.store(std.simd.u8x16.load(a, a0 + y * s), mut out, o + y * 16) }
+    } else {
+        for y in 0..h { save8(std.bytes.load_u64_le(a, a0 + y * s), mut out, o + y * 16) }
+    }
+}
+
+/// Luma at quarter-pixel position (`x`, `y`) of the picture, into a buffer 16 wide. `w` is 16 or 8.
+@overflow(wrap)
+pub fn luma_at(p: Pic, x: i32, y: i32, mut out: [u8], o: u64, w: u64, h: u64) {
+    let s = p.s
+    let at = (p.y0().to_i64() + (y >> 2).to_i64() * s.to_i64() + (x >> 2).to_i64()).to_u64()
+    let fx = x & 3
+    let fy = y & 3
+    // The two half-pixel neighbours of each quarter position (clause 8.4.2.2.1).
+    match fy * 4 + fx {
+        0 => take(p.y, at, s, mut out, o, w, h)
+        1 => blend(p.y, at, p.right, at, s, mut out, o, w, h)
+        2 => take(p.right, at, s, mut out, o, w, h)
+        3 => blend(p.right, at, p.y, at + 1, s, mut out, o, w, h)
+        4 => blend(p.y, at, p.down, at, s, mut out, o, w, h)
+        5 => blend(p.right, at, p.down, at, s, mut out, o, w, h)
+        6 => blend(p.right, at, p.both, at, s, mut out, o, w, h)
+        7 => blend(p.right, at, p.down, at + 1, s, mut out, o, w, h)
+        8 => take(p.down, at, s, mut out, o, w, h)
+        9 => blend(p.down, at, p.both, at, s, mut out, o, w, h)
+        10 => take(p.both, at, s, mut out, o, w, h)
+        11 => blend(p.both, at, p.down, at + 1, s, mut out, o, w, h)
+        12 => blend(p.down, at, p.y, at + s, s, mut out, o, w, h)
+        13 => blend(p.down, at, p.right, at + s, s, mut out, o, w, h)
+        14 => blend(p.both, at, p.right, at + s, s, mut out, o, w, h)
+        _ => blend(p.down, at + 1, p.right, at + s, s, mut out, o, w, h)
+    }
+}
+
+/// Chroma at eighth-pixel position (`x`, `y`), into a buffer 8 wide.
+@overflow(wrap)
+pub fn chroma_at(plane: [u8], c0: u64, s: u64, x: i32, y: i32, mut out: [u8], o: u64, w: u64, h: u64) {
+    let at = (c0.to_i64() + (y >> 3).to_i64() * s.to_i64() + (x >> 3).to_i64()).to_u64()
+    let fx = (x & 7).to_u32()
+    let fy = (y & 7).to_u32()
+    let a = (8 - fx) * (8 - fy)
+    let b = fx * (8 - fy)
+    let c = (8 - fx) * fy
+    let d = fx * fy
+    for r in 0..h {
+        let p: [u8] = plane[at + r * s..at + r * s + w + 1]
+        let q: [u8] = plane[at + (r + 1) * s..at + (r + 1) * s + w + 1]
+        for i in 0..w {
+            out[o + r * 8 + i] = ((a * p[i].to_u32() + b * p[i + 1].to_u32() + c * q[i].to_u32() + d * q[i + 1].to_u32() + 32) >> 6).to_u8()
+        }
+    }
+}
+
+/// The mean of two predictions, for a block that looks both ways.
+@overflow(wrap)
+pub fn mean_into(a: [u8], b: [u8], mut out: [u8], o: u64, stride: u64, w: u64, h: u64) {
+    for y in 0..h {
+        for x in 0..w / 4 {
+            let at = o + y * stride + x * 4
+            for i in at..at + 4 { out[i] = ((a[i].to_u32() + b[i].to_u32() + 1) >> 1).to_u8() }
+        }
+    }
+}

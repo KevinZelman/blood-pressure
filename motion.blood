@@ -1,0 +1,124 @@
+/// Finding where a block came from in another picture.
+namespace webready
+
+priv fn mv_costs() -> [u16; 2048] {
+    let t: [u16; 2048] = [0; 2048]
+    for i in 0..2048u64 {
+        // About 2 log2(n + 1) bits, in 1/16 bit.
+        let n = i + 1
+        let whole: u64 = 0
+        while n >> whole > 1 { whole += 1 }
+        let part = (n << 4 >> whole) - 16
+        t[i] = (32 * whole + 2 * part + (if i == 0 { 12 } else { 28 })).to_u16()
+    }
+    t
+}
+priv const MV_COST: [u16; 2048] = mv_costs()
+
+/// What it takes to search for one block.
+@derive(Copy)
+pub struct Hunt {
+    /// The block in the source, and its size.
+    px: i32, py: i32, w: u64, h: u64
+    /// The predicted vector, and the price of a bit in SATD, times 16.
+    guess: Mv
+    price: u32
+}
+
+@derive(Copy)
+pub struct Found { mv: Mv, cost: u32 }
+
+@inline @overflow(wrap)
+pub fn mv_bits(a: Mv, b: Mv) -> u32 {
+    let x = (a.x.to_i32() - b.x.to_i32()).abs()
+    let y = (a.y.to_i32() - b.y.to_i32()).abs()
+    MV_COST[std.num.min(x, 2047).to_u64()].to_u32() + MV_COST[std.num.min(y, 2047).to_u64()].to_u32()
+}
+
+@inline @overflow(wrap)
+pub fn Hunt.toll(h: Hunt, mv: Mv) -> u32 { mv_bits(mv, h.guess) * h.price >> 8 }
+
+/// Keeps the block, and the filter around it, inside the padding.
+@inline
+priv fn fence(p: Pic, h: Hunt, x: i32, y: i32) -> (i32, i32) {
+    let room = PAD.to_i32() - 24
+    (
+        std.num.clamp(x, -h.px - room, p.w.to_i32() - h.px - h.w.to_i32() + room),
+        std.num.clamp(y, -h.py - room, p.h.to_i32() - h.py - h.h.to_i32() + room),
+    )
+}
+
+@overflow(wrap)
+priv fn whole_cost(p: Pic, src: Src, h: Hunt, x: i32, y: i32) -> u32 {
+    let a = h.py.to_u64() * src.s + h.px.to_u64()
+    let b = (p.y0().to_i64() + (h.py + y).to_i64() * p.s.to_i64() + (h.px + x).to_i64()).to_u64()
+    sad(src.y, a, src.s, p.y, b, p.s, h.w, h.h) + h.toll(Mv { x: (x * 4).to_i16(), y: (y * 4).to_i16() })
+}
+
+priv const HEX_X: [i32; 6] = [-2, -1, 1, 2, 1, -1]
+priv const HEX_Y: [i32; 6] = [0, 2, 2, 0, -2, -2]
+priv const RING_X: [i32; 8] = [0, 0, -1, 1, -1, -1, 1, 1]
+priv const RING_Y: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+
+/// Finds the best vector near any of `starts`: whole pixels by SAD, then halves and quarters by SATD.
+@overflow(wrap)
+pub fn hunt(p: Pic, src: Src, h: Hunt, starts: [Mv], fine: bool) -> Found {
+    let bx: i32 = 0
+    let by: i32 = 0
+    let best = std.u32.MAX
+    for m in starts {
+        let (x, y) = fence(p, h, m.x.to_i32() + 2 >> 2, m.y.to_i32() + 2 >> 2)
+        if best != std.u32.MAX && x == bx && y == by { continue }
+        let c = whole_cost(p, src, h, x, y)
+        if c < best { best = c; bx = x; by = y }
+    }
+    // Hexagons until the middle one wins, then its eight neighbours.
+    for _ in 0..16u64 {
+        let cx = bx
+        let cy = by
+        for i in 0..6u64 {
+            let (x, y) = fence(p, h, cx + HEX_X[i], cy + HEX_Y[i])
+            let c = whole_cost(p, src, h, x, y)
+            if c < best { best = c; bx = x; by = y }
+        }
+        if bx == cx && by == cy { break }
+    }
+    let cx = bx
+    let cy = by
+    for i in 0..8u64 {
+        let (x, y) = fence(p, h, cx + RING_X[i], cy + RING_Y[i])
+        let c = whole_cost(p, src, h, x, y)
+        if c < best { best = c; bx = x; by = y }
+    }
+    let mv = Mv { x: (bx * 4).to_i16(), y: (by * 4).to_i16() }
+    let cost = part_cost(p, src, h, mv)
+    // The predicted vector is cheap to send, so it gets its own look at its exact place.
+    let gx = h.guess.x.to_i32()
+    let gy = h.guess.y.to_i32()
+    let (fx, fy) = fence(p, h, gx >> 2, gy >> 2)
+    if fx == gx >> 2 && fy == gy >> 2 && h.guess != mv {
+        let c = part_cost(p, src, h, h.guess)
+        if c < cost { cost = c; mv = h.guess }
+    }
+    let step: i32 = 2
+    while step > 0 {
+        for _ in 0..(if fine { 3u64 } else { 2 }) {
+            let mid = mv
+            for i in 0..4u64 {
+                let t = Mv { x: (mid.x.to_i32() + RING_X[i] * step).to_i16(), y: (mid.y.to_i32() + RING_Y[i] * step).to_i16() }
+                let c = part_cost(p, src, h, t)
+                if c < cost { cost = c; mv = t }
+            }
+            if mv == mid { break }
+        }
+        step /= 2
+    }
+    Found { mv, cost }
+}
+
+@overflow(wrap)
+priv fn part_cost(p: Pic, src: Src, h: Hunt, mv: Mv) -> u32 {
+    let buf: [u8; 256] = [0; 256]
+    luma_at(p, h.px * 4 + mv.x.to_i32(), h.py * 4 + mv.y.to_i32(), mut buf, 0, h.w, h.h)
+    satd(src.y, h.py.to_u64() * src.s + h.px.to_u64(), src.s, buf, 0, 16, h.w, h.h) + h.toll(mv)
+}

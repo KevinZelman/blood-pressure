@@ -1,0 +1,115 @@
+/// CABAC, the adaptive arithmetic coder of H.264 (clause 9.3.4). It writes bits, or only counts what they would cost.
+namespace webready
+
+pub struct Cabac {
+    /// Each context as state * 2 + most likely value.
+    st: [u8; 460] = [0; 460]
+    counting: bool = false
+    /// In 1/256 bit, while counting.
+    cost: u32 = 0
+    low: u32 = 0
+    range: u32 = 510
+    queue: i32 = -9
+    pending: u64 = 0
+    out: Vec<u8> = []
+}
+
+/// Contexts for a slice. `model` 0 is an I slice and 1 to 3 are cabac_init_idc 0 to 2.
+pub fn first_contexts(model: u64, qp: i32) -> [u8; 460] {
+    let st: [u8; 460] = [0; 460]
+    for i in 0..460u64 {
+        let m = CTX_INIT[(i * 4 + model) * 2].to_i32()
+        let n = CTX_INIT[(i * 4 + model) * 2 + 1].to_i32()
+        let pre = std.num.clamp((m * qp >> 4) + n, 1, 126)
+        st[i] = (if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }).to_u8()
+    }
+    st
+}
+
+@overflow(wrap)
+priv fn Cabac.spill(mut c: Cabac) {
+    if c.queue < 0 { return }
+    let q = c.queue.to_u32()
+    let byte = c.low >> (q + 10)
+    c.low &= (0x400u32 << q) - 1
+    c.queue -= 8
+    if byte & 255 == 255 { c.pending += 1; return }
+    let carry = byte >> 8
+    let n = c.out.len()
+    if carry != 0 && n > 0 { c.out[n - 1] = c.out[n - 1] + 1 }
+    while c.pending > 0 { c.out.push((carry + 255).to_u8()); c.pending -= 1 }
+    c.out.push(byte.to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn Cabac.bin(mut c: Cabac, ctx: u64, b: u32) {
+    let s = c.st[ctx]
+    c.st[ctx] = NEXT_STATE[(s.to_u32() * 2 + b).to_u64()]
+    if c.counting { c.cost += BIN_COST[(s.to_u32() ^ b).to_u64()]; return }
+    c.write(s.to_u32(), b)
+}
+
+@overflow(wrap)
+priv fn Cabac.write(mut c: Cabac, s: u32, b: u32) {
+    let lps = RANGE_LPS[((s >> 1) * 4 + (c.range >> 6 & 3)).to_u64()].to_u32()
+    c.range -= lps
+    if b != s & 1 { c.low += c.range; c.range = lps }
+    let shift = c.range.leading_zeros() - 23
+    c.range <<= shift
+    c.low <<= shift
+    c.queue += shift.to_i32()
+    c.spill()
+}
+
+/// A bin that is as likely to be 0 as 1.
+@overflow(wrap)
+pub fn Cabac.even(mut c: Cabac, b: u32) {
+    if c.counting { c.cost += 256; return }
+    c.low <<= 1
+    if b != 0 { c.low += c.range }
+    c.queue += 1
+    c.spill()
+}
+
+/// A 0 where the slice, or an I_PCM macroblock, could have ended.
+@overflow(wrap)
+pub fn Cabac.go_on(mut c: Cabac) {
+    if c.counting { return }
+    c.range -= 2
+    let shift = c.range.leading_zeros() - 23
+    c.range <<= shift
+    c.low <<= shift
+    c.queue += shift.to_i32()
+    c.spill()
+}
+
+/// Ends the slice, its stop bit included.
+@overflow(wrap)
+pub fn Cabac.finish(mut c: Cabac) {
+    c.range -= 2
+    c.low += c.range
+    c.low <<= 7
+    c.queue += 7
+    c.spill()
+    c.low = (c.low & ~0x7fu32) | 0x80
+    c.low <<= 3
+    c.queue += 3
+    c.spill()
+    if c.queue > -8 {
+        c.low <<= (-c.queue).to_u32()
+        c.queue = 0
+        c.spill()
+    }
+    while c.pending > 0 { c.out.push(255); c.pending -= 1 }
+}
+
+/// UEGk suffix bins: an escape past the unary prefix.
+@overflow(wrap)
+pub fn Cabac.escape(mut c: Cabac, value: u32, order: u32) {
+    let k = order
+    let v = value
+    while v >= 1u32 << k { c.even(1); v -= 1u32 << k; k += 1 }
+    c.even(0)
+    while k > 0 { k -= 1; c.even(v >> k & 1) }
+}

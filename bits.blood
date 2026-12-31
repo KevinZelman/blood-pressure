@@ -1,0 +1,60 @@
+/// Bit strings, Exp-Golomb numbers and NAL units.
+namespace webready
+
+pub struct Bits { bytes: Vec<u8> = [], hold: u32 = 0, n: u32 = 0 }
+
+pub fn Bits.put(mut b: Bits, value: u32, count: u32) {
+    let i = count
+    while i > 0 {
+        i -= 1
+        b.hold = b.hold << 1 | (value >> i & 1)
+        b.n += 1
+        if b.n == 8 { b.bytes.push(b.hold.to_u8()); b.hold = 0; b.n = 0 }
+    }
+}
+
+/// ue(v)
+pub fn Bits.ue(mut b: Bits, value: u32) {
+    let v = value + 1
+    let len: u32 = 0
+    while v >> len > 1 { len += 1 }
+    b.put(0, len)
+    b.put(v, len + 1)
+}
+
+/// se(v)
+pub fn Bits.se(mut b: Bits, value: i32) { b.ue(if value > 0 { (value * 2 - 1).to_u32() } else { (-value * 2).to_u32() }) }
+
+/// The stop bit, then zeros up to the next byte.
+pub fn Bits.trail(mut b: Bits) {
+    b.put(1, 1)
+    while b.n != 0 { b.put(0, 1) }
+}
+
+/// Ones up to the next byte, as CABAC slice data needs.
+pub fn Bits.align_ones(mut b: Bits) { while b.n != 0 { b.put(1, 1) } }
+
+/// A NAL unit without a start code or length. A 3 goes in wherever two zeros would meet a small byte.
+pub fn nal(ref_idc: u8, kind: u8, body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(body.len() + body.len() / 64 + 8)
+    out.push(ref_idc << 5 | kind)
+    let zeros: u32 = 0
+    for b in body {
+        if zeros >= 2 && b <= 3 { out.push(3); zeros = 0 }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+test "Exp-Golomb codes match the standard's table 9-2" {
+    let b = Bits {}
+    b.ue(0); b.ue(1); b.ue(4); b.se(-1)
+    // 1 010 00101 011, then a stop bit
+    b.trail()
+    assert b.bytes == [0b10100010, 0b10111000]
+}
+
+test "a NAL never holds a start code" {
+    assert nal(3, 5, [0, 0, 1, 0, 0, 0]) == [0x65, 0, 0, 3, 1, 0, 0, 3, 0]
+}

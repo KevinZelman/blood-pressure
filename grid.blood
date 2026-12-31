@@ -1,0 +1,447 @@
+/// What the blocks of a picture look like to their neighbours, and how a macroblock is written.
+namespace webready
+
+@derive(Copy, Eq)
+pub enum Slice { I, P, B }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Outside the picture, or not coded yet.
+    None
+    Intra4
+    Intra16
+    Inter
+    /// Predicted from its neighbours, with nothing sent but a flag.
+    Skip
+    /// The same prediction in a B slice, with a residual.
+    Direct
+}
+
+/// How a macroblock is cut into parts that move.
+@derive(Copy, Eq)
+pub enum Cut { Whole, Rows, Columns, Quarters }
+
+/// One coded macroblock.
+pub struct Mb {
+    kind: Kind = .Skip
+    cut: Cut = .Whole
+    /// By quarter: is list 0 used, is list 1 used, and is it direct.
+    use0: [bool; 4] = [false; 4]
+    use1: [bool; 4] = [false; 4]
+    direct: [bool; 4] = [false; 4]
+    mv0: [Mv; 4] = [Mv {}; 4]
+    mv1: [Mv; 4] = [Mv {}; 4]
+    mode4: [u8; 16] = [2; 16]
+    mode16: u64 = 0
+    chroma: u64 = 0
+    t8: bool = false
+    /// Luma quarters with levels in bits 0 to 3, and 0, 1 (DC) or 2 (DC and AC) for chroma.
+    cbp: u32 = 0
+    cbpc: u32 = 0
+    qp: i32 = 26
+    /// Levels in scan order: 16 for each 4x4 block in coding order, or 64 for each 8x8 block.
+    luma: [i16; 256] = [0; 256]
+    dc: [i16; 16] = [0; 16]
+    cdc: [i16; 8] = [0; 8]
+    cac: [i16; 128] = [0; 128]
+    /// Non-zero levels in each 4x4 block, in coding order. Then the DC blocks: luma, Cb, Cr.
+    n: [u8; 16] = [0; 16]
+    nc: [u8; 8] = [0; 8]
+    nd: [u8; 3] = [0; 3]
+}
+
+pub const NOWHERE: i8 = -2
+priv const OUTSIDE: u8 = 255
+
+/// State of a whole picture, with a border so that every neighbour can be read.
+pub struct Grid {
+    mbw: u64, mbh: u64
+    /// Strides of the 4x4 luma, 4x4 chroma and macroblock arrays.
+    bs: u64, cs: u64, ms: u64
+    n: Vec<u8>, nu: Vec<u8>, nv: Vec<u8>
+    mode4: Vec<i8>
+    ref0: Vec<i8>, ref1: Vec<i8>
+    mv0: Vec<Mv>, mv1: Vec<Mv>
+    /// Sizes of the motion vector differences.
+    md0: Vec<Mv>, md1: Vec<Mv>
+    kind: Vec<Kind>
+    cbp: Vec<u8>
+    dc: Vec<u8>
+    chroma: Vec<u8>
+    t8: Vec<bool>
+    qp: Vec<i8>
+}
+
+pub fn Grid.new(mbw: u64, mbh: u64) -> Grid {
+    let bs = mbw * 4 + 2
+    let cs = mbw * 2 + 2
+    let ms = mbw + 2
+    let nb = bs * (mbh * 4 + 1)
+    let nc = cs * (mbh * 2 + 1)
+    let nm = ms * (mbh + 1)
+    let g = Grid {
+        mbw, mbh, bs, cs, ms
+        n: Vec.filled(nb, 0u8), nu: Vec.filled(nc, 0u8), nv: Vec.filled(nc, 0u8), mode4: Vec.filled(nb, 2i8)
+        ref0: Vec.filled(nb, -1i8), ref1: Vec.filled(nb, -1i8), mv0: Vec.filled(nb, Mv {}), mv1: Vec.filled(nb, Mv {})
+        md0: Vec.filled(nb, Mv {}), md1: Vec.filled(nb, Mv {})
+        kind: Vec.filled(nm, Kind.None), cbp: Vec.filled(nm, 0u8), dc: Vec.filled(nm, 0u8), chroma: Vec.filled(nm, 0u8), t8: Vec.filled(nm, false), qp: Vec.filled(nm, 0i8)
+    }
+    for i in 0..nb { if i < bs || i % bs == 0 || i % bs == bs - 1 { g.n[i] = OUTSIDE; g.mode4[i] = -1; g.ref0[i] = NOWHERE; g.ref1[i] = NOWHERE } }
+    for i in 0..nc { if i < cs || i % cs == 0 || i % cs == cs - 1 { g.nu[i] = OUTSIDE; g.nv[i] = OUTSIDE } }
+    g
+}
+
+/// Forgets the last picture, before the next.
+pub fn Grid.clear(mut g: Grid) { for i in 0..g.kind.len() { g.kind[i] = .None } }
+
+@inline pub fn Grid.b(g: Grid, mx: u64, my: u64) -> u64 { (my * 4 + 1) * g.bs + mx * 4 + 1 }
+@inline pub fn Grid.c(g: Grid, mx: u64, my: u64) -> u64 { (my * 2 + 1) * g.cs + mx * 2 + 1 }
+@inline pub fn Grid.m(g: Grid, mx: u64, my: u64) -> u64 { (my + 1) * g.ms + mx + 1 }
+
+pub fn Grid.near(g: Grid, mx: u64, my: u64) -> Near {
+    let m = g.m(mx, my)
+    Near { left: g.kind[m - 1] != .None, top: g.kind[m - g.ms] != .None, corner: g.kind[m - g.ms - 1] != .None, right: g.kind[m - g.ms + 1] != .None }
+}
+
+/// Records a macroblock so that its neighbours, and its own later parts, can see it.
+pub fn Grid.put(mut g: Grid, mx: u64, my: u64, mb: Mb) {
+    let b = g.b(mx, my)
+    let c = g.c(mx, my)
+    let m = g.m(mx, my)
+    let four = mb.kind == .Intra4
+    for k in 0..16u64 {
+        let i = b + BLOCK_Y[k].to_u64() * g.bs + BLOCK_X[k].to_u64()
+        g.n[i] = mb.n[k]
+        g.mode4[i] = if four { mb.mode4[k].to_i8() } else { 2 }
+        let q = k / 4
+        g.ref0[i] = if mb.use0[q] { 0 } else { -1 }
+        g.ref1[i] = if mb.use1[q] { 0 } else { -1 }
+        g.mv0[i] = if mb.use0[q] { mb.mv0[q] } else { Mv {} }
+        g.mv1[i] = if mb.use1[q] { mb.mv1[q] } else { Mv {} }
+        g.md0[i] = Mv {}
+        g.md1[i] = Mv {}
+    }
+    for k in 0..4u64 {
+        let i = c + k / 2 * g.cs + k % 2
+        g.nu[i] = mb.nc[k]
+        g.nv[i] = mb.nc[4 + k]
+    }
+    g.kind[m] = mb.kind
+    g.cbp[m] = (mb.cbp | mb.cbpc << 4).to_u8()
+    g.dc[m] = (if mb.nd[0] != 0 { 1 } else { 0 }) + (if mb.nd[1] != 0 { 2 } else { 0 }) + (if mb.nd[2] != 0 { 4 } else { 0 })
+    g.chroma[m] = mb.chroma.to_u8()
+    g.t8[m] = mb.t8
+    g.qp[m] = mb.qp.to_i8()
+}
+
+@inline
+priv fn middle(a: i16, b: i16, c: i16) -> i16 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// The predicted vector of a part whose top left 4x4 block is `at` and that is `wide` blocks across (clause 8.4.1.3).
+/// `corner` says whether the block past its top right can have been coded already.
+@overflow(wrap)
+pub fn predict_mv(refs: [i8], mvs: [Mv], bs: u64, at: u64, wide: u64, corner: bool, cut: Cut, second: bool) -> Mv {
+    let a = at - 1
+    let b = at - bs
+    let c = if corner && refs[at - bs + wide] != NOWHERE { at - bs + wide } else { at - bs - 1 }
+    let ra = refs[a]
+    let rb = refs[b]
+    let rc = refs[c]
+    match cut {
+        .Rows => { if second { if ra == 0 { return mvs[a] } } else { if rb == 0 { return mvs[b] } } }
+        .Columns => { if second { if rc == 0 { return mvs[c] } } else { if ra == 0 { return mvs[a] } } }
+        _ => {}
+    }
+    if rb == NOWHERE && rc == NOWHERE && ra != NOWHERE { return mvs[a] }
+    let same = (if ra == 0 { 1u32 } else { 0 }) + (if rb == 0 { 1u32 } else { 0 }) + (if rc == 0 { 1u32 } else { 0 })
+    if same == 1 { return if ra == 0 { mvs[a] } else if rb == 0 { mvs[b] } else { mvs[c] } }
+    Mv { x: middle(mvs[a].x, mvs[b].x, mvs[c].x), y: middle(mvs[a].y, mvs[b].y, mvs[c].y) }
+}
+
+/// The vector of a skipped macroblock in a P slice.
+pub fn Grid.skip_mv(g: Grid, mx: u64, my: u64) -> Mv {
+    let at = g.b(mx, my)
+    let a = at - 1
+    let b = at - g.bs
+    if g.ref0[a] == NOWHERE || g.ref0[b] == NOWHERE { return Mv {} }
+    if (g.ref0[a] == 0 && g.mv0[a] == Mv {}) || (g.ref0[b] == 0 && g.mv0[b] == Mv {}) { return Mv {} }
+    predict_mv(g.ref0, g.mv0, g.bs, at, 4, true, .Whole, false)
+}
+
+@overflow(wrap)
+priv fn residual(mut c: Cabac, cat: u64, l: [i16], count: u64) {
+    let sig = SIG_AT[cat].to_u64()
+    let last = LAST_AT[cat].to_u64()
+    let abs = ABS_AT[cat].to_u64()
+    let end = l.len() - 1
+    let left = count
+    let i: u64 = 0
+    while i < end {
+        let on = l[i] != 0
+        let k = if cat == 5 { SIG_8X8[i].to_u64() } else { i }
+        c.bin(sig + k, if on { 1 } else { 0 })
+        if on {
+            left -= 1
+            c.bin(last + (if cat == 5 { LAST_8X8[i].to_u64() } else { i }), if left == 0 { 1 } else { 0 })
+            if left == 0 { break }
+        }
+        i += 1
+    }
+    let ones: u64 = 1
+    let big: u64 = 0
+    let most: u64 = if cat == 3 { 4 } else { 5 }
+    left = count
+    let p = i + 1
+    while left > 0 {
+        p -= 1
+        let v = l[p].to_i32()
+        if v == 0 { continue }
+        left -= 1
+        let size = (if v < 0 { -v } else { v }).to_u32()
+        let first = abs + (if big > 0 { 0 } else { std.num.min(ones, 4) })
+        if size == 1 {
+            c.bin(first, 0)
+            ones += 1
+        } else {
+            c.bin(first, 1)
+            let more = abs + 4 + std.num.min(most, big + 1)
+            let k: u32 = 2
+            while k < size && k < 15 { c.bin(more, 1); k += 1 }
+            if size < 15 { c.bin(more, 0) } else { c.escape(size - 15, 0) }
+            big += 1
+        }
+        c.even(if v < 0 { 1 } else { 0 })
+    }
+}
+
+@inline
+priv fn flag_ctx(a: u8, b: u8, intra: bool) -> u64 {
+    let edge: u64 = if intra { 1 } else { 0 }
+    (if a == OUTSIDE { edge } else if a != 0 { 1 } else { 0 }) + 2 * (if b == OUTSIDE { edge } else if b != 0 { 1 } else { 0 })
+}
+
+/// A block with its coded flag, whose context counts the neighbours that have levels.
+@inline
+priv fn block(mut c: Cabac, cat: u64, l: [i16], count: u8, a: u8, b: u8, intra: bool) {
+    c.bin(CBF_AT[cat].to_u64() + flag_ctx(a, b, intra), if count != 0 { 1 } else { 0 })
+    if count != 0 { residual(mut c, cat, l, count.to_u64()) }
+}
+
+@overflow(wrap)
+priv fn mvd_part(mut c: Cabac, base: u64, v: i32, near: i32) {
+    let size = (if v < 0 { -v } else { v }).to_u32()
+    let first: u64 = if near > 32 { 2 } else if near > 2 { 1 } else { 0 }
+    if size == 0 { c.bin(base + first, 0); return }
+    c.bin(base + first, 1)
+    let ctx: u64 = 3
+    let k: u32 = 1
+    while k < size && k < 9 { c.bin(base + ctx, 1); if ctx < 6 { ctx += 1 }; k += 1 }
+    if size < 9 { c.bin(base + ctx, 0) } else { c.escape(size - 9, 3) }
+    c.even(if v < 0 { 1 } else { 0 })
+}
+
+@overflow(wrap)
+priv fn send_mv(mut c: Cabac, refs: [i8], mvs: [Mv], mut md: [Mv], bs: u64, at: u64, w: u64, h: u64, corner: bool, cut: Cut, second: bool) {
+    let p = predict_mv(refs, mvs, bs, at, w, corner, cut, second)
+    let mv = mvs[at]
+    let dx = mv.x.to_i32() - p.x.to_i32()
+    let dy = mv.y.to_i32() - p.y.to_i32()
+    let a = md[at - 1]
+    let b = md[at - bs]
+    mvd_part(mut c, 40, dx, a.x.to_i32() + b.x.to_i32())
+    mvd_part(mut c, 47, dy, a.y.to_i32() + b.y.to_i32())
+    let d = Mv { x: (if dx < 0 { -dx } else { dx }).to_i16(), y: (if dy < 0 { -dy } else { dy }).to_i16() }
+    for y in 0..h { for x in 0..w { md[at + y * bs + x] = d } }
+}
+
+/// 1 for list 0, 2 for list 1, 3 for both.
+@inline
+priv fn way(mb: Mb, q: u64) -> u64 { (if mb.use0[q] { 1 } else { 0 }) + (if mb.use1[q] { 2 } else { 0 }) }
+
+/// The four binary digits after `1 1` of each two-part B type, then a fifth for those that have one, by the ways of
+/// its parts. The row is `(first - 1) * 3 + second - 1`. Rows of 16x8 come first, and 8x16 adds one to the type.
+priv const PAIR_TYPE: [u8; 9] = [4, 8, 12, 10, 6, 14, 16, 18, 20]
+
+priv fn b_type(mut c: Cabac, t: u64, ctx: u64) {
+    c.bin(27 + ctx, if t == 0 { 0 } else { 1 })
+    if t == 0 { return }
+    if t < 3 { c.bin(30, 0); c.bin(32, (t - 1).to_u32()); return }
+    c.bin(30, 1)
+    // Types 3 to 10 are four digits. 11 and 22 are odd ones out, and 12 to 21 are five digits.
+    let bits: u32 = if t <= 10 { (t - 3).to_u32() } else if t == 11 { 14 } else if t == 22 { 15 } else { (t + 4).to_u32() >> 1 }
+    c.bin(31, bits >> 3)
+    c.bin(32, bits >> 2 & 1)
+    c.bin(32, bits >> 1 & 1)
+    c.bin(32, bits & 1)
+    if t >= 12 && t <= 21 { c.bin(32, (t & 1).to_u32()) }
+}
+
+priv fn intra_type(mut c: Cabac, mb: Mb, base: u64, islice: bool, ctx: u64) {
+    c.bin(base + ctx, if mb.kind == .Intra16 { 1 } else { 0 })
+    if mb.kind != .Intra16 { return }
+    let k: u64 = if islice { 3 } else { 1 }
+    let j: u64 = if islice { 1 } else { 0 }
+    c.go_on()
+    c.bin(base + k, if mb.cbp != 0 { 1 } else { 0 })
+    c.bin(base + k + 1, if mb.cbpc != 0 { 1 } else { 0 })
+    if mb.cbpc != 0 { c.bin(base + k + 1 + j, mb.cbpc >> 1) }
+    c.bin(base + k + 2 + j, (mb.mode16 >> 1).to_u32())
+    c.bin(base + k + 2 + 2 * j, (mb.mode16 & 1).to_u32())
+}
+
+/// Writes one macroblock, which `put` has already recorded. `last` is the qp and the qp change of the one before.
+@overflow(wrap)
+pub fn write_mb(mut c: Cabac, mut g: Grid, mx: u64, my: u64, mb: Mb, slice: Slice, mut last_qp: i32, mut last_delta: i32) {
+    let m = g.m(mx, my)
+    let ka = g.kind[m - 1]
+    let kb = g.kind[m - g.ms]
+    let intra = mb.kind == .Intra4 || mb.kind == .Intra16
+    let at = g.b(mx, my)
+    let bs = g.bs
+    if slice != .I {
+        let base: u64 = if slice == .P { 11 } else { 24 }
+        let ctx = (if ka != .None && ka != .Skip { 1 } else { 0 }) + (if kb != .None && kb != .Skip { 1u64 } else { 0 })
+        c.bin(base + ctx, if mb.kind == .Skip { 1 } else { 0 })
+        if mb.kind == .Skip { last_delta = 0; return }
+    }
+    // The type.
+    match slice {
+        .I => {
+            let ctx = (if ka != .None && ka != .Intra4 { 1 } else { 0 }) + (if kb != .None && kb != .Intra4 { 1u64 } else { 0 })
+            // The I slice contexts start at 3, and the later digits count from there too.
+            intra_type(mut c, mb, 3, true, ctx)
+        }
+        .P => {
+            c.bin(14, if intra { 1 } else { 0 })
+            if intra { intra_type(mut c, mb, 17, false, 0) } else {
+                match mb.cut {
+                    .Whole => { c.bin(15, 0); c.bin(16, 0) }
+                    .Quarters => { c.bin(15, 0); c.bin(16, 1) }
+                    .Columns => { c.bin(15, 1); c.bin(17, 0) }
+                    .Rows => { c.bin(15, 1); c.bin(17, 1) }
+                }
+            }
+        }
+        .B => {
+            let ctx = (if ka != .None && ka != .Skip && ka != .Direct { 1 } else { 0 }) + (if kb != .None && kb != .Skip && kb != .Direct { 1u64 } else { 0 })
+            if intra {
+                c.bin(27 + ctx, 1); c.bin(30, 1); c.bin(31, 1); c.bin(32, 1); c.bin(32, 0); c.bin(32, 1)
+                intra_type(mut c, mb, 32, false, 0)
+            } else if mb.kind == .Direct { b_type(mut c, 0, ctx) } else {
+                match mb.cut {
+                    .Whole => b_type(mut c, way(mb, 0), ctx)
+                    .Quarters => b_type(mut c, 22, ctx)
+                    .Rows => b_type(mut c, PAIR_TYPE[(way(mb, 0) - 1) * 3 + way(mb, 2) - 1].to_u64(), ctx)
+                    .Columns => {
+                        let t = PAIR_TYPE[(way(mb, 0) - 1) * 3 + way(mb, 1) - 1].to_u64()
+                        b_type(mut c, t + 1, ctx)
+                    }
+                }
+            }
+        }
+    }
+    let t8_ctx = 399 + (if g.t8[m - 1] && ka != .None { 1 } else { 0 }) + (if g.t8[m - g.ms] && kb != .None { 1u64 } else { 0 })
+    if intra {
+        if mb.kind == .Intra4 {
+            c.bin(t8_ctx, 0)
+            for k in 0..16u64 {
+                let i = at + BLOCK_Y[k].to_u64() * bs + BLOCK_X[k].to_u64()
+                let guess = guess_mode(g.mode4[i - 1], g.mode4[i - bs])
+                let mode = mb.mode4[k].to_u32()
+                if mode == guess { c.bin(68, 1) } else {
+                    let r = if mode > guess { mode - 1 } else { mode }
+                    c.bin(68, 0); c.bin(69, r & 1); c.bin(69, r >> 1 & 1); c.bin(69, r >> 2)
+                }
+            }
+        }
+        let ctx = 64 + (if ka != .None && g.chroma[m - 1] != 0 { 1 } else { 0 }) + (if kb != .None && g.chroma[m - g.ms] != 0 { 1u64 } else { 0 })
+        c.bin(ctx, if mb.chroma != 0 { 1 } else { 0 })
+        if mb.chroma != 0 { c.bin(67, if mb.chroma > 1 { 1 } else { 0 }); if mb.chroma > 1 { c.bin(67, if mb.chroma > 2 { 1 } else { 0 }) } }
+    } else if mb.kind == .Inter {
+        if mb.cut == .Quarters {
+            for q in 0..4u64 {
+                if slice == .P { c.bin(21, 1) } else if mb.direct[q] { c.bin(36, 0) } else {
+                    c.bin(36, 1)
+                    let w = way(mb, q)
+                    if w == 3 { c.bin(37, 1); c.bin(38, 0); c.bin(39, 0); c.bin(39, 0) } else { c.bin(37, 0); c.bin(39, (w - 1).to_u32()) }
+                }
+            }
+        }
+        for list in 0..2u64 {
+            let step: u64 = if mb.cut == .Rows { 2 } else { 1 }
+            let parts: u64 = match mb.cut { .Whole => 1, .Quarters => 4, _ => 2 }
+            for p in 0..parts {
+                let q = p * step
+                if mb.direct[q] || !(if list == 0 { mb.use0[q] } else { mb.use1[q] }) { continue }
+                let w: u64 = if mb.cut == .Whole || mb.cut == .Rows { 4 } else { 2 }
+                let h: u64 = if mb.cut == .Whole || mb.cut == .Columns { 4 } else { 2 }
+                let i = at + q / 2 * 2 * bs + q % 2 * 2
+                let corner = !(mb.cut == .Quarters && q == 3) && !(mb.cut == .Rows && p == 1)
+                if list == 0 { send_mv(mut c, g.ref0, g.mv0, mut g.md0, bs, i, w, h, corner, mb.cut, p == 1) }
+                else { send_mv(mut c, g.ref1, g.mv1, mut g.md1, bs, i, w, h, corner, mb.cut, p == 1) }
+            }
+        }
+    }
+    if mb.kind != .Intra16 { write_cbp(mut c, g, m, mb, ka, kb) }
+    if mb.cbp != 0 && !intra { c.bin(t8_ctx, if mb.t8 { 1 } else { 0 }) }
+    if mb.cbp == 0 && mb.cbpc == 0 && mb.kind != .Intra16 { last_delta = 0; return }
+    // The change of qp.
+    let delta = mb.qp - last_qp
+    c.bin(60 + (if last_delta != 0 { 1 } else { 0 }), if delta != 0 { 1 } else { 0 })
+    if delta != 0 {
+        let v = (if delta > 0 { 2 * delta - 1 } else { -2 * delta }).to_u32()
+        if v > 1 { c.bin(62, 1) } else { c.bin(62, 0) }
+        for _ in 2..v { c.bin(63, 1) }
+        if v > 1 { c.bin(63, 0) }
+    }
+    last_delta = delta
+    last_qp = mb.qp
+    let da: u8 = if ka == .None { OUTSIDE } else { g.dc[m - 1] }
+    let db: u8 = if kb == .None { OUTSIDE } else { g.dc[m - g.ms] }
+    if mb.kind == .Intra16 { block(mut c, 0, mb.dc, mb.nd[0], bit_of(da, 1), bit_of(db, 1), true) }
+    for k in 0..16u64 {
+        if mb.cbp >> (k / 4).to_u32() & 1 == 0 { continue }
+        if mb.t8 {
+            if k % 4 == 0 { residual(mut c, 5, mb.luma[k * 16..k * 16 + 64], mb.n[k].to_u64()) }
+            continue
+        }
+        let i = at + BLOCK_Y[k].to_u64() * bs + BLOCK_X[k].to_u64()
+        if mb.kind == .Intra16 { block(mut c, 1, mb.luma[k * 16 + 1..k * 16 + 16], mb.n[k], g.n[i - 1], g.n[i - bs], true) }
+        else { block(mut c, 2, mb.luma[k * 16..k * 16 + 16], mb.n[k], g.n[i - 1], g.n[i - bs], intra) }
+    }
+    if mb.cbpc == 0 { return }
+    block(mut c, 3, mb.cdc[0..4], mb.nd[1], bit_of(da, 2), bit_of(db, 2), intra)
+    block(mut c, 3, mb.cdc[4..8], mb.nd[2], bit_of(da, 4), bit_of(db, 4), intra)
+    if mb.cbpc < 2 { return }
+    let ci = g.c(mx, my)
+    for k in 0..8u64 {
+        let i = ci + k % 4 / 2 * g.cs + k % 2
+        if k < 4 { block(mut c, 4, mb.cac[k * 16 + 1..k * 16 + 16], mb.nc[k], g.nu[i - 1], g.nu[i - g.cs], intra) }
+        else { block(mut c, 4, mb.cac[k * 16 + 1..k * 16 + 16], mb.nc[k], g.nv[i - 1], g.nv[i - g.cs], intra) }
+    }
+}
+
+@inline
+priv fn bit_of(v: u8, bit: u8) -> u8 { if v == OUTSIDE { v } else { v & bit } }
+
+@inline
+pub fn guess_mode(a: i8, b: i8) -> u32 { if a < 0 || b < 0 { 2 } else { std.num.min(a, b).to_u32() } }
+
+@inline
+priv fn off(x: u32, bit: u32) -> u64 { if x >> bit & 1 == 0 { 1 } else { 0 } }
+
+@overflow(wrap)
+priv fn write_cbp(mut c: Cabac, g: Grid, m: u64, mb: Mb, ka: Kind, kb: Kind) {
+    // A neighbour outside the picture counts as coded.
+    let a: u32 = if ka == .None { 15 } else { g.cbp[m - 1].to_u32() }
+    let b: u32 = if kb == .None { 15 } else { g.cbp[m - g.ms].to_u32() }
+    let v = mb.cbp
+    c.bin(73 + off(a, 1) + 2 * off(b, 2), v & 1)
+    c.bin(73 + off(v, 0) + 2 * off(b, 3), v >> 1 & 1)
+    c.bin(73 + off(a, 3) + 2 * off(v, 0), v >> 2 & 1)
+    c.bin(73 + off(v, 2) + 2 * off(v, 1), v >> 3)
+    let ca = a >> 4
+    let cb = b >> 4
+    c.bin(77 + (if ca != 0 { 1 } else { 0 }) + (if cb != 0 { 2u64 } else { 0 }), if mb.cbpc != 0 { 1 } else { 0 })
+    if mb.cbpc != 0 { c.bin(81 + (if ca == 2 { 1 } else { 0 }) + (if cb == 2 { 2u64 } else { 0 }), mb.cbpc >> 1) }
+}

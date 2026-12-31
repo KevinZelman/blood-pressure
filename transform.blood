@@ -1,0 +1,315 @@
+/// Transforms and quantization (clauses 8.5 and, for the forward side, the usual integer inverse of them).
+namespace webready
+
+/// How hard one macroblock is quantized, and what a bit is worth against squared error.
+@derive(Copy)
+pub struct Quant {
+    qp: i32
+    rem: u64
+    per: i32
+    /// Rounding, in 1/64 of a step.
+    dead: i32
+}
+
+pub fn Quant.of(qp: i32, dead: i32) -> Quant { Quant { qp, rem: (qp % 6).to_u64(), per: qp / 6, dead } }
+
+/// 4x4 forward transform of `a - b`, in raster order.
+@overflow(wrap)
+pub fn dct4(a: [u8], a0: u64, sa: u64, b: [u8], b0: u64, sb: u64) -> [i32; 16] {
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4u64 {
+        let p: [u8] = a[a0 + y * sa..a0 + y * sa + 4]
+        let q: [u8] = b[b0 + y * sb..b0 + y * sb + 4]
+        let d0 = p[0].to_i32() - q[0].to_i32()
+        let d1 = p[1].to_i32() - q[1].to_i32()
+        let d2 = p[2].to_i32() - q[2].to_i32()
+        let d3 = p[3].to_i32() - q[3].to_i32()
+        let s03 = d0 + d3
+        let s12 = d1 + d2
+        let m03 = d0 - d3
+        let m12 = d1 - d2
+        t[y * 4] = s03 + s12
+        t[y * 4 + 1] = 2 * m03 + m12
+        t[y * 4 + 2] = s03 - s12
+        t[y * 4 + 3] = m03 - 2 * m12
+    }
+    let o: [i32; 16] = [0; 16]
+    for x in 0..4u64 {
+        let s03 = t[x] + t[12 + x]
+        let s12 = t[4 + x] + t[8 + x]
+        let m03 = t[x] - t[12 + x]
+        let m12 = t[4 + x] - t[8 + x]
+        o[x] = s03 + s12
+        o[4 + x] = 2 * m03 + m12
+        o[8 + x] = s03 - s12
+        o[12 + x] = m03 - 2 * m12
+    }
+    o
+}
+
+@inline
+priv fn byte(v: i32) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
+
+/// Adds the inverse transform of `c` to the block at `at`.
+@overflow(wrap)
+pub fn add4(c: [i32; 16], mut out: [u8], at: u64, s: u64) {
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4u64 {
+        let i = y * 4
+        let e = c[i] + c[i + 2]
+        let f = c[i] - c[i + 2]
+        let g = (c[i + 1] >> 1) - c[i + 3]
+        let h = c[i + 1] + (c[i + 3] >> 1)
+        t[i] = e + h; t[i + 1] = f + g; t[i + 2] = f - g; t[i + 3] = e - h
+    }
+    for x in 0..4u64 {
+        let e = t[x] + t[8 + x]
+        let f = t[x] - t[8 + x]
+        let g = (t[4 + x] >> 1) - t[12 + x]
+        let h = t[4 + x] + (t[12 + x] >> 1)
+        let p = at + x
+        out[p] = byte(out[p].to_i32() + (e + h + 32 >> 6))
+        out[p + s] = byte(out[p + s].to_i32() + (f + g + 32 >> 6))
+        out[p + 2 * s] = byte(out[p + 2 * s].to_i32() + (f - g + 32 >> 6))
+        out[p + 3 * s] = byte(out[p + 3 * s].to_i32() + (e - h + 32 >> 6))
+    }
+}
+
+/// One 8-point forward pass over `v[at], v[at + step], ..`.
+@inline @overflow(wrap)
+priv fn forward8(mut v: [i32; 64], at: u64, k: u64) {
+    let s07 = v[at] + v[at + 7 * k]
+    let s16 = v[at + k] + v[at + 6 * k]
+    let s25 = v[at + 2 * k] + v[at + 5 * k]
+    let s34 = v[at + 3 * k] + v[at + 4 * k]
+    let d07 = v[at] - v[at + 7 * k]
+    let d16 = v[at + k] - v[at + 6 * k]
+    let d25 = v[at + 2 * k] - v[at + 5 * k]
+    let d34 = v[at + 3 * k] - v[at + 4 * k]
+    let a0 = s07 + s34
+    let a1 = s16 + s25
+    let a2 = s07 - s34
+    let a3 = s16 - s25
+    let a4 = d16 + d25 + d07 + (d07 >> 1)
+    let a5 = d07 - d34 - d25 - (d25 >> 1)
+    let a6 = d07 + d34 - d16 - (d16 >> 1)
+    let a7 = d16 - d25 + d34 + (d34 >> 1)
+    v[at] = a0 + a1
+    v[at + k] = a4 + (a7 >> 2)
+    v[at + 2 * k] = a2 + (a3 >> 1)
+    v[at + 3 * k] = a5 + (a6 >> 2)
+    v[at + 4 * k] = a0 - a1
+    v[at + 5 * k] = a6 - (a5 >> 2)
+    v[at + 6 * k] = (a2 >> 1) - a3
+    v[at + 7 * k] = (a4 >> 2) - a7
+}
+
+@inline @overflow(wrap)
+priv fn inverse8(mut v: [i32; 64], at: u64, k: u64) {
+    let s0 = v[at]; let s1 = v[at + k]; let s2 = v[at + 2 * k]; let s3 = v[at + 3 * k]
+    let s4 = v[at + 4 * k]; let s5 = v[at + 5 * k]; let s6 = v[at + 6 * k]; let s7 = v[at + 7 * k]
+    let a0 = s0 + s4
+    let a2 = s0 - s4
+    let a4 = (s2 >> 1) - s6
+    let a6 = (s6 >> 1) + s2
+    let b0 = a0 + a6
+    let b2 = a2 + a4
+    let b4 = a2 - a4
+    let b6 = a0 - a6
+    let a1 = s5 - s3 - s7 - (s7 >> 1)
+    let a3 = s1 + s7 - s3 - (s3 >> 1)
+    let a5 = s7 - s1 + s5 + (s5 >> 1)
+    let a7 = s3 + s5 + s1 + (s1 >> 1)
+    let b1 = (a7 >> 2) + a1
+    let b3 = a3 + (a5 >> 2)
+    let b5 = (a3 >> 2) - a5
+    let b7 = a7 - (a1 >> 2)
+    v[at] = b0 + b7
+    v[at + k] = b2 + b5
+    v[at + 2 * k] = b4 + b3
+    v[at + 3 * k] = b6 + b1
+    v[at + 4 * k] = b6 - b1
+    v[at + 5 * k] = b4 - b3
+    v[at + 6 * k] = b2 - b5
+    v[at + 7 * k] = b0 - b7
+}
+
+@overflow(wrap)
+pub fn dct8(a: [u8], a0: u64, sa: u64, b: [u8], b0: u64, sb: u64) -> [i32; 64] {
+    let v: [i32; 64] = [0; 64]
+    for y in 0..8u64 {
+        let p: [u8] = a[a0 + y * sa..a0 + y * sa + 8]
+        let q: [u8] = b[b0 + y * sb..b0 + y * sb + 8]
+        for x in 0..8u64 { v[y * 8 + x] = p[x].to_i32() - q[x].to_i32() }
+    }
+    for i in 0..8u64 { forward8(mut v, i * 8, 1) }
+    for i in 0..8u64 { forward8(mut v, i, 8) }
+    v
+}
+
+@overflow(wrap)
+pub fn add8(move c: [i32; 64], mut out: [u8], at: u64, s: u64) {
+    let v = c
+    for i in 0..8u64 { inverse8(mut v, i * 8, 1) }
+    for i in 0..8u64 { inverse8(mut v, i, 8) }
+    for y in 0..8u64 {
+        let row = at + y * s
+        for x in 0..8u64 { out[row + x] = byte(out[row + x].to_i32() + (v[y * 8 + x] + 32 >> 6)) }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn level(c: i32, mf: i32, round: i32, bits: i32) -> i32 {
+    let m = (if c < 0 { -c } else { c }) * mf + round >> bits
+    if c < 0 { -m } else { m }
+}
+
+@inline @overflow(wrap)
+priv fn rounding(q: Quant, bits: i32) -> i32 { ((1i64 << bits.to_i64()) * q.dead.to_i64() / 64).to_i32() }
+
+/// Quantizes a 4x4 block into scan order from `first`. Returns how many levels are not zero.
+@overflow(wrap)
+pub fn quant4(c: [i32; 16], q: Quant, first: u64, mut out: [i16]) -> u64 {
+    let bits = 15 + q.per
+    let round = rounding(q, bits)
+    let n: u64 = 0
+    for i in first..16u64 {
+        let p = ZIGZAG4[i].to_u64()
+        let l = level(c[p], QUANT4[q.rem * 16 + p], round, bits)
+        out[i] = l.to_i16()
+        if l != 0 { n += 1 }
+    }
+    n
+}
+
+/// Turns levels back into coefficients. With `first` 1 the DC is left at zero for the caller.
+@overflow(wrap)
+pub fn scale4(l: [i16], q: Quant, first: u64) -> [i32; 16] {
+    let c: [i32; 16] = [0; 16]
+    for i in first..16u64 {
+        let p = ZIGZAG4[i].to_u64()
+        c[p] = l[i].to_i32() * SCALE4[q.rem * 16 + p] << q.per
+    }
+    c
+}
+
+@overflow(wrap)
+pub fn quant8(c: [i32; 64], q: Quant, mut out: [i16]) -> u64 {
+    let bits = 16 + q.per
+    let round = rounding(q, bits)
+    let n: u64 = 0
+    for i in 0..64u64 {
+        let p = ZIGZAG8[i].to_u64()
+        let l = level(c[p], QUANT8[q.rem * 64 + p], round, bits)
+        out[i] = l.to_i16()
+        if l != 0 { n += 1 }
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn scale8(l: [i16], q: Quant) -> [i32; 64] {
+    let c: [i32; 64] = [0; 64]
+    for i in 0..64u64 {
+        if l[i] != 0 {
+            let p = ZIGZAG8[i].to_u64()
+            let v = l[i].to_i32() * SCALE8[q.rem * 64 + p] * 16
+            c[p] = if q.per >= 6 { v << q.per - 6 } else { v + (1 << 5 - q.per) >> 6 - q.per }
+        }
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn hadamard4(v: [i32; 16]) -> [i32; 16] {
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4u64 {
+        let a = v[y * 4] + v[y * 4 + 3]
+        let b = v[y * 4 + 1] + v[y * 4 + 2]
+        let c = v[y * 4 + 1] - v[y * 4 + 2]
+        let d = v[y * 4] - v[y * 4 + 3]
+        t[y * 4] = a + b; t[y * 4 + 1] = d + c; t[y * 4 + 2] = a - b; t[y * 4 + 3] = d - c
+    }
+    let o: [i32; 16] = [0; 16]
+    for x in 0..4u64 {
+        let a = t[x] + t[12 + x]
+        let b = t[4 + x] + t[8 + x]
+        let c = t[4 + x] - t[8 + x]
+        let d = t[x] - t[12 + x]
+        o[x] = a + b; o[4 + x] = d + c; o[8 + x] = a - b; o[12 + x] = d - c
+    }
+    o
+}
+
+/// The 16 luma DCs of an Intra 16x16 macroblock, by block column and row, to levels in scan order.
+@overflow(wrap)
+pub fn quant_dc16(dc: [i32; 16], q: Quant, mut out: [i16]) -> u64 {
+    let h = hadamard4(dc)
+    let bits = 16 + q.per
+    let round = rounding(q, bits)
+    let n: u64 = 0
+    for i in 0..16u64 {
+        let l = level(h[ZIGZAG4[i].to_u64()] >> 1, QUANT4[q.rem * 16], round, bits)
+        out[i] = l.to_i16()
+        if l != 0 { n += 1 }
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn scale_dc16(l: [i16], q: Quant) -> [i32; 16] {
+    let v: [i32; 16] = [0; 16]
+    for i in 0..16u64 { v[ZIGZAG4[i].to_u64()] = l[i].to_i32() }
+    let h = hadamard4(v)
+    let k = SCALE4[q.rem * 16] * 16
+    for i in 0..16u64 { h[i] = if q.per >= 6 { h[i] * k << q.per - 6 } else { h[i] * k + (1 << 5 - q.per) >> 6 - q.per } }
+    h
+}
+
+/// The four DCs of one chroma plane, in raster order, which is also their scan order.
+@overflow(wrap)
+pub fn quant_dc2(d: [i32; 4], q: Quant, mut out: [i16]) -> u64 {
+    let h = [d[0] + d[1] + d[2] + d[3], d[0] - d[1] + d[2] - d[3], d[0] + d[1] - d[2] - d[3], d[0] - d[1] - d[2] + d[3]]
+    let bits = 16 + q.per
+    let round = rounding(q, bits)
+    let n: u64 = 0
+    for i in 0..4u64 {
+        let l = level(h[i], QUANT4[q.rem * 16], round, bits)
+        out[i] = l.to_i16()
+        if l != 0 { n += 1 }
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn scale_dc2(l: [i16], q: Quant) -> [i32; 4] {
+    let a = l[0].to_i32(); let b = l[1].to_i32(); let c = l[2].to_i32(); let d = l[3].to_i32()
+    let k = SCALE4[q.rem * 16] * 16
+    [
+        ((a + b + c + d) * k << q.per) >> 5, ((a - b + c - d) * k << q.per) >> 5,
+        ((a + b - c - d) * k << q.per) >> 5, ((a - b - c + d) * k << q.per) >> 5,
+    ]
+}
+
+priv fn noisy() -> [u8; 64] {
+    let a: [u8; 64] = [0; 64]
+    let x: u32 = 7
+    for i in 0..64u64 { x = x.wrapping_mul(1103515245).wrapping_add(12345); a[i] = (x >> 16 & 255).to_u8() }
+    a
+}
+
+test "at a fine step the 4x4 and 8x8 transforms give the picture back" {
+    let src = noisy()
+    let flat: [u8; 64] = [128; 64]
+    let q = Quant.of(0, 32)
+    let l8: [i16; 64] = [0; 64]
+    let _ = quant8(dct8(src, 0, 8, flat, 0, 8), q, mut l8)
+    let got: [u8; 64] = [128; 64]
+    add8(scale8(l8, q), mut got, 0, 8)
+    for i in 0..64u64 { assert (got[i].to_i32() - src[i].to_i32()).abs() <= 1 }
+    let l4: [i16; 16] = [0; 16]
+    let _ = quant4(dct4(src, 0, 8, flat, 0, 8), q, 0, mut l4)
+    let small: [u8; 64] = [128; 64]
+    add4(scale4(l4, q, 0), mut small, 0, 8)
+    for y in 0..4u64 { for x in 0..4u64 { assert (small[y * 8 + x].to_i32() - src[y * 8 + x].to_i32()).abs() <= 1 } }
+}

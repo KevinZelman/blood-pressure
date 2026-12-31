@@ -1,0 +1,391 @@
+/// Reading and writing MP4 files (ISO/IEC 14496-12 and -14).
+namespace webready
+
+pub enum Bad { NotMp4, NoVideo, Broken }
+
+/// The sound of a file, exactly as it was stored.
+pub struct Sound {
+    /// The sample description, and the edit list if there is one.
+    entry: Vec<u8> = [], edits: Vec<u8> = []
+    scale: u32 = 0
+    /// Runs of equal durations.
+    times: Vec<(u32, u32)> = []
+    sizes: Vec<u32> = []
+    data: Vec<u8> = []
+}
+
+/// Whether the sound is in the usual MP4 family (AAC, mostly) and not raw, Opus or something else.
+pub fn Sound.is_aac(s: Sound) -> bool { s.entry.len() >= 8 && s.entry[4..8] == std.bytes.of_str("mp4a") }
+
+pub struct Movie { shape: Shape, frames: u64, scale: u32, sound: Option<Sound>, steady: bool, seconds: f64 }
+
+@derive(Copy)
+priv struct Box4 { kind: u32, from: u64, to: u64 }
+
+priv fn u32_at(b: [u8], at: u64) -> u32 fails { Bad } {
+    if at + 4 > b.len() { fail .Broken }
+    std.bytes.load_u32_be(b, at)
+}
+priv fn u64_at(b: [u8], at: u64) -> u64 fails { Bad } { (u32_at(b, at)?.to_u64() << 32) + u32_at(b, at + 4)?.to_u64() }
+
+priv fn name4(s: str) -> u32 { let v: u32 = 0; for i in 0..4u64 { v = v << 8 | s.byte(i).to_u32() }; v }
+
+/// The boxes between `from` and `to`.
+priv fn boxes(b: [u8], from: u64, to: u64) -> Vec<Box4> fails { Bad } {
+    let out: Vec<Box4> = []
+    let at = from
+    while at + 8 <= to {
+        let size = u32_at(b, at)?.to_u64()
+        let kind = u32_at(b, at + 4)?
+        let head: u64 = 8
+        if size == 1 { size = u64_at(b, at + 8)?; head = 16 } else if size == 0 { size = to - at }
+        if size < head || size > to - at { fail .Broken }
+        out.push(Box4 { kind, from: at + head, to: at + size })
+        at += size
+    }
+    out
+}
+
+/// Follows a path such as "mdia/minf" down from a box.
+priv fn down(b: [u8], from: Box4, path: str) -> Option<Box4> fails { Bad } {
+    let here = from
+    for part in path.split("/") {
+        let hit = false
+        for x in boxes(b, here.from, here.to)? { if x.kind == name4(part) && !hit { here = x; hit = true } }
+        if !hit { return .None }
+    }
+    .Some(here)
+}
+
+priv fn need(b: [u8], from: Box4, path: str) -> Box4 fails { Bad } {
+    let .Some(x) = down(b, from, path)? else { fail .Broken }
+    x
+}
+
+/// (count, value) pairs of an stts box.
+priv fn runs(b: [u8], x: Box4) -> Vec<(u32, u32)> fails { Bad } {
+    let n = u32_at(b, x.from + 4)?.to_u64()
+    if n * 8 > b.len() { fail .Broken }
+    let out: Vec<(u32, u32)> = []
+    for i in 0..n { out.push((u32_at(b, x.from + 8 + i * 8)?, u32_at(b, x.from + 12 + i * 8)?)) }
+    out
+}
+
+priv fn sizes_of(b: [u8], stbl: Box4) -> Vec<u32> fails { Bad } {
+    let x = need(b, stbl, "stsz")?
+    let same = u32_at(b, x.from + 4)?
+    let n = u32_at(b, x.from + 8)?.to_u64()
+    if n > b.len() { fail .Broken }
+    let out: Vec<u32> = []
+    for i in 0..n { out.push(if same != 0 { same } else { u32_at(b, x.from + 12 + i * 4)? }) }
+    out
+}
+
+priv fn read_sound(b: [u8], trak: Box4) -> Sound fails { Bad } {
+    let stbl = need(b, trak, "mdia/minf/stbl")?
+    let stsd = need(b, stbl, "stsd")?
+    let mdhd = need(b, trak, "mdia/mdhd")?
+    let long = b[mdhd.from] == 1
+    let s = Sound { scale: u32_at(b, mdhd.from + (if long { 20 } else { 12 }))?, times: runs(b, need(b, stbl, "stts")?)?, sizes: sizes_of(b, stbl)? }
+    let size = u32_at(b, stsd.from + 8)?.to_u64()
+    if stsd.from + 8 + size > stsd.to { fail .Broken }
+    s.entry = b[stsd.from + 8..stsd.from + 8 + size].to_vec()
+    if down(b, trak, "edts")? is .Some(e) { s.edits = b[e.from - 8..e.to].to_vec() }
+    // Where each chunk is, and how many samples it holds.
+    let wide = down(b, stbl, "co64")?
+    let co = if wide is .Some(w) { w } else { need(b, stbl, "stco")? }
+    let chunks = u32_at(b, co.from + 4)?.to_u64()
+    let sc = need(b, stbl, "stsc")?
+    let rows = u32_at(b, sc.from + 4)?.to_u64()
+    let row: u64 = 0
+    let next: u64 = 0
+    for c in 0..chunks {
+        while row + 1 < rows && u32_at(b, sc.from + 8 + (row + 1) * 12)?.to_u64() <= c + 1 { row += 1 }
+        let n = u32_at(b, sc.from + 12 + row * 12)?.to_u64()
+        let at = if wide.is_some() { u64_at(b, co.from + 8 + c * 8)? } else { u32_at(b, co.from + 8 + c * 4)?.to_u64() }
+        for _ in 0..n {
+            if next >= s.sizes.len() { break }
+            let len = s.sizes[next].to_u64()
+            if at + len > b.len() { fail .Broken }
+            add(mut s.data, b[at..at + len])
+            at += len
+            next += 1
+        }
+    }
+    if next != s.sizes.len() { fail .Broken }
+    s
+}
+
+/// Reads what the optimizer needs from an MP4 or MOV file.
+pub fn read_movie(b: [u8]) -> Movie fails { Bad } {
+    let top = Box4 { kind: 0, from: 0, to: b.len() }
+    let .Some(moov) = (down(b, top, "moov") catch { _ => fail Bad.NotMp4 }) else { fail .NotMp4 }
+    let mvhd = need(b, moov, "mvhd")?
+    let scale = u32_at(b, mvhd.from + (if b[mvhd.from] == 1 { 20 } else { 12 }))?
+    let sound: Option<Sound> = .None
+    let out: Option<Movie> = .None
+    for t in boxes(b, moov.from, moov.to)? {
+        if t.kind != name4("trak") { continue }
+        let kind = u32_at(b, need(b, t, "mdia/hdlr")?.from + 8)?
+        if kind == name4("soun") && sound.is_none() { sound = .Some(read_sound(b, t)?) }
+        if kind != name4("vide") || out.is_some() { continue }
+        let tkhd = need(b, t, "tkhd")?
+        let long: u64 = if b[tkhd.from] == 1 { 12 } else { 0 }
+        // A picture on its side has nothing on the matrix's diagonal.
+        let side = u32_at(b, tkhd.from + 40 + long)? == 0
+        let stbl = need(b, t, "mdia/minf/stbl")?
+        let stsd = need(b, stbl, "stsd")?
+        let w = u32_at(b, stsd.from + 40)?.to_u64() >> 16
+        let h = u32_at(b, stsd.from + 40)?.to_u64() & 0xffff
+        let mdhd = need(b, t, "mdia/mdhd")?
+        let rate = u32_at(b, mdhd.from + (if b[mdhd.from] == 1 { 20 } else { 12 }))?.to_u64()
+        let n: u64 = 0
+        let ticks: u64 = 0
+        let stts = runs(b, need(b, stbl, "stts")?)?
+        for r in stts { n += r.0.to_u64(); ticks += r.0.to_u64() * r.1.to_u64() }
+        if n == 0 || ticks == 0 || rate == 0 || w < 16 || h < 16 { fail .Broken }
+        // Files often can't write a frame's length exactly and alternate between two neighbours, which is still steady.
+        let (low, high) = (stts[0].1, stts[0].1)
+        for r in stts { low = std.num.min(low, r.1); high = std.num.max(high, r.1) }
+        let steady = high - low <= 1
+        let (num, den) = usual_rate(rate * n, ticks)
+        // The colour codes, where the file gives them. They sit after 78 bytes of picture description.
+        let colour: [u8; 3] = [2, 2, 2]
+        let entry = Box4 { kind: 0, from: stsd.from + 16 + 78, to: stsd.from + 8 + u32_at(b, stsd.from + 8)?.to_u64() }
+        if (down(b, entry, "colr") catch { _ => .None }) is .Some(c) && c.to >= c.from + 10 && c.to <= b.len() {
+            let tag = u32_at(b, c.from)?
+            if tag == name4("nclx") || tag == name4("nclc") { colour = [b[c.from + 5], b[c.from + 7], b[c.from + 9]] }
+        }
+        out = .Some(Movie {
+            shape: Shape { w: (if side { h } else { w }) / 2 * 2, h: (if side { w } else { h }) / 2 * 2, num, den, colour }
+            frames: n, scale, sound: .None, steady, seconds: ticks.to_f64() / rate.to_f64()
+        })
+    }
+    let .Some(m) = move out else { fail .NoVideo }
+    m.sound = move sound
+    m
+}
+
+/// The everyday frame rate next to `a / b`, or else `a / b` itself.
+priv fn usual_rate(a: u64, b: u64) -> (u64, u64) {
+    let fps = a.to_f64() / b.to_f64()
+    for r in [(24000u64, 1001u64), (24, 1), (25, 1), (30000, 1001), (30, 1), (48, 1), (50, 1), (60000, 1001), (60, 1)] {
+        if (fps * r.1.to_f64() / r.0.to_f64() - 1.0).abs() < 0.0004 { return r }
+    }
+    let g = common(a, b)
+    if a / g < 1_000_000 { (a / g, b / g) } else { ((fps * 1000.0 + 0.5).to_u64(), 1000) }
+}
+
+test "a rate that ticks can't write exactly is still 24" {
+    let (n, d) = usual_rate(16000 * 3012, 2007984)
+    assert n == 24 && d == 1
+    assert usual_rate(30000 * 100, 100100).1 == 1001
+}
+
+priv fn common(a: u64, b: u64) -> u64 { let x = a; let y = b; while y != 0 { let r = x % y; x = y; y = r }; x }
+
+/// Starts a box, and gives the place of its length for `close`.
+priv fn open(mut o: Vec<u8>, kind: str) -> u64 {
+    let at = o.len()
+    w32(mut o, 0)
+    add(mut o, std.bytes.of_str(kind))
+    at
+}
+priv fn close(mut o: Vec<u8>, at: u64) {
+    let n = o.len() - at
+    for i in 0..4u64 { o[at + i] = (n >> 24 - 8 * i & 255).to_u8() }
+}
+priv fn w32(mut o: Vec<u8>, v: u64) { for i in 0..4u64 { o.push((v >> 24 - 8 * i & 255).to_u8()) } }
+priv fn w16(mut o: Vec<u8>, v: u64) { o.push((v >> 8 & 255).to_u8()); o.push((v & 255).to_u8()) }
+priv fn zeros(mut o: Vec<u8>, n: u64) { for _ in 0..n { o.push(0) } }
+
+priv fn matrix(mut o: Vec<u8>) { for v in [0x10000u64, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { w32(mut o, v) } }
+
+priv fn track_head(mut o: Vec<u8>, id: u64, ticks: u64, w: u64, h: u64) {
+    let b = open(mut o, "tkhd")
+    w32(mut o, 3); w32(mut o, 0); w32(mut o, 0); w32(mut o, id); w32(mut o, 0); w32(mut o, ticks)
+    zeros(mut o, 8); w16(mut o, 0); w16(mut o, if w == 0 { 1 } else { 0 }); w16(mut o, if w == 0 { 0x100 } else { 0 }); w16(mut o, 0)
+    matrix(mut o)
+    w32(mut o, w << 16); w32(mut o, h << 16)
+    close(mut o, b)
+}
+
+/// Everything in `mdia` up to `stbl`, which stays open. Answers with the boxes to close, innermost last.
+priv fn media_head(mut o: Vec<u8>, scale: u64, ticks: u64, video: bool) -> [u64; 3] {
+    let mdia = open(mut o, "mdia")
+    let mdhd = open(mut o, "mdhd")
+    w32(mut o, 0); w32(mut o, 0); w32(mut o, 0); w32(mut o, scale); w32(mut o, ticks); w16(mut o, 0x55c4); w16(mut o, 0)
+    close(mut o, mdhd)
+    let hdlr = open(mut o, "hdlr")
+    w32(mut o, 0); w32(mut o, 0); add(mut o, std.bytes.of_str(if video { "vide" } else { "soun" })); zeros(mut o, 13)
+    close(mut o, hdlr)
+    let minf = open(mut o, "minf")
+    let head = open(mut o, if video { "vmhd" } else { "smhd" })
+    w32(mut o, if video { 1 } else { 0 }); zeros(mut o, if video { 8 } else { 4 })
+    close(mut o, head)
+    let dinf = open(mut o, "dinf")
+    let dref = open(mut o, "dref")
+    w32(mut o, 0); w32(mut o, 1)
+    let url = open(mut o, "url ")
+    w32(mut o, 1)
+    close(mut o, url); close(mut o, dref); close(mut o, dinf)
+    [mdia, minf, open(mut o, "stbl")]
+}
+
+priv fn table(mut o: Vec<u8>, kind: str, rows: [u64], width: u64) {
+    let b = open(mut o, kind)
+    w32(mut o, 0); w32(mut o, rows.len() / width)
+    for v in rows { w32(mut o, v) }
+    close(mut o, b)
+}
+
+/// Sample sizes, chunk lengths and chunk offsets.
+priv fn chunk_tables(mut o: Vec<u8>, sizes: [u64], counts: [u64], at: [u64]) {
+    let stsc: Vec<u64> = []
+    for i in 0..counts.len() { if i == 0 || counts[i] != counts[i - 1] { stsc.push(i + 1); stsc.push(counts[i]); stsc.push(1) } }
+    table(mut o, "stsc", stsc, 3)
+    let b = open(mut o, "stsz")
+    w32(mut o, 0); w32(mut o, 0); w32(mut o, sizes.len())
+    for v in sizes { w32(mut o, v) }
+    close(mut o, b)
+    table(mut o, "stco", at, 1)
+}
+
+/// Writes a file whose index comes first, so that it can start to play before it has all arrived.
+/// `units` are in coding order.
+pub fn write_movie(shape: Shape, units: [Unit], sound: Option<Sound>, scale: u32) -> Vec<u8> {
+    let n = units.len()
+    let secs = (n * shape.den).to_f64() / shape.num.to_f64()
+    let ticks = (secs * scale.to_f64()).to_u64()
+    // Half a second of picture, then half a second of sound, and so on.
+    let per = std.num.max(shape.num / shape.den / 2, 1)
+    let v_counts: Vec<u64> = []
+    let a_counts: Vec<u64> = []
+    let v_at: Vec<u64> = []
+    let a_at: Vec<u64> = []
+    let body: Vec<u8> = []
+    let done: u64 = 0
+    let a_next: u64 = 0
+    let a_byte: u64 = 0
+    let a_len: u64 = 0
+    if sound is .Some(s) { a_len = s.sizes.len() }
+    while done < n {
+        let k = std.num.min(per, n - done)
+        v_at.push(body.len())
+        v_counts.push(k)
+        for i in done..done + k { add(mut body, units[i].data) }
+        done += k
+        if sound is .Some(s) {
+            let want = if done == n { a_len } else { a_len * done / n }
+            if want > a_next {
+                a_at.push(body.len())
+                a_counts.push(want - a_next)
+                let bytes: u64 = 0
+                for i in a_next..want { bytes += s.sizes[i].to_u64() }
+                add(mut body, s.data[a_byte..a_byte + bytes])
+                a_byte += bytes
+                a_next = want
+            }
+        }
+    }
+    let head = index(shape, units, sound, scale, ticks, v_counts, a_counts, v_at, a_at, 0)
+    let shift = head.len() + 8
+    let out = index(shape, units, sound, scale, ticks, v_counts, a_counts, v_at, a_at, shift)
+    w32(mut out, body.len() + 8)
+    add(mut out, std.bytes.of_str("mdat"))
+    add(mut out, body)
+    out
+}
+
+priv fn index(shape: Shape, units: [Unit], sound: Option<Sound>, scale: u32, ticks: u64, v_counts: [u64], a_counts: [u64], v_at: [u64], a_at: [u64], shift: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let ftyp = open(mut o, "ftyp")
+    add(mut o, std.bytes.of_str("isom")); w32(mut o, 0x200); add(mut o, std.bytes.of_str("isomiso2avc1mp41"))
+    close(mut o, ftyp)
+    let moov = open(mut o, "moov")
+    let mvhd = open(mut o, "mvhd")
+    w32(mut o, 0); w32(mut o, 0); w32(mut o, 0); w32(mut o, scale.to_u64()); w32(mut o, ticks); w32(mut o, 0x10000); w16(mut o, 0x100); zeros(mut o, 10)
+    matrix(mut o); zeros(mut o, 24); w32(mut o, 3)
+    close(mut o, mvhd)
+    // The picture track.
+    let trak = open(mut o, "trak")
+    track_head(mut o, 1, ticks, shape.w, shape.h)
+    // Pictures are shown two frames after they could be decoded, so the track starts two frames in.
+    let edts = open(mut o, "edts")
+    let elst = open(mut o, "elst")
+    w32(mut o, 0); w32(mut o, 1); w32(mut o, ticks); w32(mut o, 2 * shape.den); w32(mut o, 0x10000)
+    close(mut o, elst); close(mut o, edts)
+    let m = media_head(mut o, shape.num, units.len() * shape.den, true)
+    let stsd = open(mut o, "stsd")
+    w32(mut o, 0); w32(mut o, 1)
+    let avc1 = open(mut o, "avc1")
+    zeros(mut o, 6); w16(mut o, 1); zeros(mut o, 16); w16(mut o, shape.w); w16(mut o, shape.h); w32(mut o, 0x480000); w32(mut o, 0x480000)
+    w32(mut o, 0); w16(mut o, 1); zeros(mut o, 32); w16(mut o, 24); w16(mut o, 0xffff)
+    let avcc = open(mut o, "avcC")
+    let a = sps(shape)
+    let b = pps()
+    o.push(1); o.push(a[1]); o.push(a[2]); o.push(a[3]); o.push(0xff); o.push(0xe1)
+    w16(mut o, a.len()); add(mut o, a); o.push(1); w16(mut o, b.len()); add(mut o, b)
+    o.push(0xfd); o.push(0xf8); o.push(0xf8); o.push(0)
+    close(mut o, avcc)
+    let colr = open(mut o, "colr")
+    add(mut o, std.bytes.of_str("nclx")); w16(mut o, shape.colour[0].to_u64()); w16(mut o, shape.colour[1].to_u64()); w16(mut o, shape.colour[2].to_u64()); o.push(0)
+    close(mut o, colr)
+    close(mut o, avc1); close(mut o, stsd)
+    table(mut o, "stts", [units.len(), shape.den], 2)
+    let keys: Vec<u64> = [i + 1 for i in 0..units.len() if units[i].key]
+    table(mut o, "stss", keys, 1)
+    let late: Vec<u64> = []
+    for i in 0..units.len() { late.push(1); late.push((units[i].show + 2 - i) * shape.den) }
+    table(mut o, "ctts", late, 2)
+    chunk_tables(mut o, [u.data.len() for u in units], v_counts, [x + shift for x in v_at])
+    close(mut o, m[2]); close(mut o, m[1]); close(mut o, m[0]); close(mut o, trak)
+    if sound is .Some(s) {
+        let t = open(mut o, "trak")
+        let long: u64 = 0
+        for r in s.times { long += r.0.to_u64() * r.1.to_u64() }
+        track_head(mut o, 2, long * scale.to_u64() / s.scale.to_u64(), 0, 0)
+        add(mut o, s.edits)
+        let q = media_head(mut o, s.scale.to_u64(), long, false)
+        let d = open(mut o, "stsd")
+        w32(mut o, 0); w32(mut o, 1); add(mut o, s.entry)
+        close(mut o, d)
+        let rows: Vec<u64> = []
+        for r in s.times { rows.push(r.0.to_u64()); rows.push(r.1.to_u64()) }
+        table(mut o, "stts", rows, 2)
+        chunk_tables(mut o, [x.to_u64() for x in s.sizes], a_counts, [x + shift for x in a_at])
+        close(mut o, q[2]); close(mut o, q[1]); close(mut o, q[0]); close(mut o, t)
+    }
+    close(mut o, moov)
+    o
+}
+
+test "a file reads back with the same pictures and sound" {
+    let shape = Shape { w: 64, h: 32, num: 30, den: 1 }
+    let frames: Vec<Vec<u8>> = [[(i * 20 + j % 7).to_u8() for j in 0..64 * 32 * 3 / 2u64] for i in 0..7u64]
+    let units = encode_group(frames, shape, 30, 0, 0, false)
+    let sound = Sound { entry: [0, 0, 0, 12, 109, 112, 52, 97, 1, 2, 3, 4], scale: 48000, times: [(3, 1024)], sizes: [2, 1, 3], data: [9, 8, 7, 6, 5, 4] }
+    let m = read_movie(write_movie(shape, units, .Some(sound), 1000))?
+    assert m.frames == 7 && m.shape.w == 64 && m.shape.h == 32 && m.shape.num == 30 && m.shape.den == 1
+    let .Some(s) = m.sound else { fail Bad.Broken }
+    assert s.data == [9, 8, 7, 6, 5, 4] && s.sizes == [2, 1, 3] && s.scale == 48000 && s.entry.len() == 12
+}
+
+test "a file that is not an MP4 is refused" {
+    assert (try { read_movie(std.bytes.of_str("hello there, this is text"))? }).is_err()
+    assert (try { read_movie([])? }).is_err()
+}
+
+/// The first sound track of a file that has no pictures.
+pub fn read_sound_only(b: [u8]) -> Option<Sound> fails { Bad } {
+    let .Some(moov) = down(b, Box4 { kind: 0, from: 0, to: b.len() }, "moov")? else { fail .NotMp4 }
+    for t in boxes(b, moov.from, moov.to)? {
+        if t.kind == name4("trak") && u32_at(b, need(b, t, "mdia/hdlr")?.from + 8)? == name4("soun") { return .Some(read_sound(b, t)?) }
+    }
+    .None
+}
+
+priv fn add(mut o: Vec<u8>, more: [u8]) {
+    o.reserve(more.len())
+    for b in more { o.push(b) }
+}

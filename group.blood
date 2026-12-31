@@ -1,0 +1,177 @@
+/// Encoding a closed group of pictures: order, references and headers.
+namespace webready
+
+/// The shape of a video.
+@derive(Copy)
+pub struct Shape {
+    w: u64, h: u64
+    /// Frames per second, as a fraction.
+    num: u64, den: u64
+    /// Primaries, transfer and matrix codes. 2 says that nobody knows, and 1 is BT.709.
+    colour: [u8; 3] = [2, 2, 2]
+}
+
+pub fn Shape.mbw(s: Shape) -> u64 { (s.w + 15) / 16 }
+pub fn Shape.mbh(s: Shape) -> u64 { (s.h + 15) / 16 }
+
+/// One coded picture: its NAL units with length prefixes, and its place in display order.
+pub struct Unit { data: Vec<u8>, show: u64, key: bool, view: Vec<u8> = [] }
+
+/// The lowest level (times ten) whose limits this video fits (table A-1).
+pub fn level_of(s: Shape) -> u32 {
+    let mbs = s.mbw() * s.mbh()
+    let rate = mbs * s.num / s.den
+    // Level, macroblocks a second, macroblocks a picture, macroblocks in the picture buffer.
+    let rows: [(u32, u64, u64, u64); 9] = [
+        (30, 40_500, 1620, 8100), (31, 108_000, 3600, 18_000), (32, 216_000, 5120, 20_480), (40, 245_760, 8192, 32_768),
+        (42, 522_240, 8704, 34_816), (50, 589_824, 22_080, 110_400), (51, 983_040, 36_864, 184_320), (52, 2_073_600, 36_864, 184_320), (62, 16_711_680, 139_264, 696_320),
+    ]
+    for r in rows { if rate <= r.1 && mbs <= r.2 && 4 * mbs <= r.3 { return r.0 } }
+    62
+}
+
+/// The sequence parameter set. High profile, four reference pictures.
+pub fn sps(s: Shape) -> Vec<u8> {
+    let b = Bits {}
+    b.put(100, 8); b.put(0, 8); b.put(level_of(s), 8)
+    b.ue(0)
+    b.ue(1); b.ue(0); b.ue(0); b.put(0, 1); b.put(0, 1)
+    // frame_num has 8 bits, and picture order is sent in 10.
+    b.ue(4); b.ue(0); b.ue(6)
+    b.ue(4); b.put(0, 1)
+    b.ue((s.mbw() - 1).to_u32()); b.ue((s.mbh() - 1).to_u32())
+    b.put(1, 1); b.put(1, 1)
+    let right = s.mbw() * 16 - s.w
+    let bottom = s.mbh() * 16 - s.h
+    if right + bottom > 0 { b.put(1, 1); b.ue(0); b.ue((right / 2).to_u32()); b.ue(0); b.ue((bottom / 2).to_u32()) } else { b.put(0, 1) }
+    b.put(1, 1)
+    b.put(1, 1); b.put(1, 8)
+    b.put(0, 1)
+    // Limited range, then the colours.
+    b.put(1, 1); b.put(5, 3); b.put(0, 1); b.put(1, 1); b.put(s.colour[0].to_u32(), 8); b.put(s.colour[1].to_u32(), 8); b.put(s.colour[2].to_u32(), 8)
+    b.put(0, 1)
+    b.put(1, 1); b.put(s.den.to_u32() >> 16, 16); b.put(s.den.to_u32() & 0xffff, 16); b.put((s.num * 2).to_u32() >> 16, 16); b.put((s.num * 2).to_u32() & 0xffff, 16); b.put(1, 1)
+    b.put(0, 1); b.put(0, 1); b.put(0, 1)
+    b.put(1, 1); b.put(1, 1); b.ue(0); b.ue(0); b.ue(11); b.ue(11); b.ue(2); b.ue(4)
+    b.trail()
+    nal(3, 7, b.bytes)
+}
+
+/// The picture parameter set: CABAC and the 8x8 transform.
+pub fn pps() -> Vec<u8> {
+    let b = Bits {}
+    b.ue(0); b.ue(0); b.put(1, 1); b.put(0, 1); b.ue(0); b.ue(0); b.ue(0); b.put(0, 1); b.put(0, 2)
+    b.se(0); b.se(0); b.se(0)
+    b.put(1, 1); b.put(0, 1); b.put(0, 1)
+    b.put(1, 1); b.put(0, 1); b.se(0)
+    b.trail()
+    nal(3, 8, b.bytes)
+}
+
+/// One step of the coding order: a frame, its type, whether others refer to it, and how much coarser than the rest it is.
+@derive(Copy)
+pub struct Step { show: u64, slice: Slice, kept: bool, extra: i32, past: u64 = 0, next: u64 = 0 }
+
+priv const I_EXTRA: i32 = 0
+priv const P_EXTRA: i32 = 0
+priv const M_EXTRA: i32 = 1
+priv const B_EXTRA: i32 = 2
+priv const STRENGTH: f64 = 2.0
+
+/// Coding order for `n` frames: a key picture, then every fourth frame from the last, then the ones between.
+pub fn order_of(n: u64) -> Vec<Step> {
+    let out: Vec<Step> = [Step { show: 0, slice: .I, kept: true, extra: I_EXTRA }]
+    let from: u64 = 0
+    while from + 1 < n {
+        let to = std.num.min(from + 4, n - 1)
+        out.push(Step { show: to, slice: .P, kept: true, extra: P_EXTRA, past: from })
+        if to - from == 4 {
+            out.push(Step { show: from + 2, slice: .B, kept: true, extra: M_EXTRA, past: from, next: to })
+            out.push(Step { show: from + 1, slice: .B, kept: false, extra: B_EXTRA, past: from, next: from + 2 })
+            out.push(Step { show: from + 3, slice: .B, kept: false, extra: B_EXTRA, past: from + 2, next: to })
+        } else { for i in from + 1..to { out.push(Step { show: i, slice: .B, kept: false, extra: B_EXTRA, past: from, next: to }) } }
+        from = to
+    }
+    out
+}
+
+/// Encodes frames (planar 4:2:0, `shape.w` by `shape.h`) as a group that nothing outside refers to.
+/// `first` is the display place of the first frame in the video, and `id` tells neighbouring key pictures apart.
+/// With `keep`, each unit also holds the picture a decoder should show, for checking.
+pub fn encode_group(frames: [Vec<u8>], shape: Shape, qp: i32, first: u64, id: u32, keep: bool) -> Vec<Unit> {
+    let mbw = shape.mbw()
+    let mbh = shape.mbh()
+    let g = Grid.new(mbw, mbh)
+    let out: Vec<Unit> = []
+    let held: Vec<Pic> = []
+    let none = Pic.blank(16, 16)
+    let refs: u32 = 0
+    let spare: Vec<Pic> = []
+    let steps = order_of(frames.len())
+    let finer = worths(frames, shape, steps, STRENGTH)
+    for n in 0..steps.len() {
+        let step = steps[n]
+        let src = Src.of(frames[step.show], shape.w, shape.h, mbw, mbh)
+        let q = std.num.clamp(qp + step.extra, 1, 51)
+        let poc = (step.show * 2).to_i32()
+        let past: u64 = 0
+        let next: u64 = 0
+        for i in 0..held.len() {
+            if held[i].poc == (step.past * 2).to_i32() { past = i }
+            if held[i].poc == (step.next * 2).to_i32() { next = i }
+        }
+        let rec = if spare.len() > 0 { spare.pop() ?? Pic.blank(mbw * 16, mbh * 16) } else { Pic.blank(mbw * 16, mbh * 16) }
+        let head = Bits {}
+        head.ue(0)
+        head.ue(match step.slice { .P => 5, .B => 6, .I => 7 })
+        head.ue(0)
+        head.put(refs & 255, 8)
+        if step.slice == .I { head.ue(id & 1) }
+        head.put(poc.to_u32() & 1023, 10)
+        if step.slice == .B { head.put(1, 1) }
+        if step.slice != .I { head.put(0, 1) }
+        if step.slice == .P {
+            // By default the newest reference comes first. Name the wanted one if it is older.
+            let back = refs - held[past].frame_num
+            if back > 1 { head.put(1, 1); head.ue(0); head.ue(back - 1); head.ue(3) } else { head.put(0, 1) }
+        }
+        if step.slice == .B { head.put(0, 1); head.put(0, 1) }
+        if step.slice == .I { head.put(0, 1); head.put(0, 1) } else if step.kept { head.put(0, 1) }
+        if step.slice != .I { head.ue(0) }
+        head.se(q - 26)
+        head.ue(0); head.se(0); head.se(0)
+        head.align_ones()
+        let plan = [Plan.of(step.slice, k) for k in 0..52i32]
+        let body = if step.slice == .I { encode_picture(src, none, none, plan, q, finer[n], mut rec, mut g) } else { encode_picture(src, held[past], held[next], plan, q, finer[n], mut rec, mut g) }
+        for b in body { head.bytes.push(b) }
+        let unit = nal(if step.kept { 3 } else { 0 }, if step.slice == .I { 5 } else { 1 }, head.bytes)
+        let data = Vec.with_capacity<u8>(unit.len() + 4)
+        for i in 0..4u64 { data.push((unit.len() >> 24 - 8 * i & 255).to_u8()) }
+        for b in unit { data.push(b) }
+        if step.kept || keep { deblock(mut rec, g) }
+        out.push(Unit { data, show: first + step.show, key: step.slice == .I, view: if keep { rec.shown(shape) } else { [] } })
+        if !step.kept { spare.push(move rec); continue }
+        rec.ready()
+        rec.poc = poc
+        rec.frame_num = refs
+        refs += 1
+        rec.mv = [if g.ref0[i] >= 0 { g.mv0[i] } else { g.mv1[i] } for i in 0..g.mv0.len()]
+        rec.refs = [std.num.max(g.ref0[i], g.ref1[i]) for i in 0..g.ref0.len()]
+        if held.len() == 4 {
+            let old: u64 = 0
+            for i in 0..held.len() { if held[i].frame_num < held[old].frame_num { old = i } }
+            if (try held.swap_remove(old)).ok() is .Some(p) { spare.push(move p) }
+        }
+        held.push(move rec)
+    }
+    out
+}
+
+/// The visible part of a picture, as planar 4:2:0.
+pub fn Pic.shown(p: Pic, shape: Shape) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(shape.w * shape.h * 3 / 2)
+    for y in 0..shape.h { let r = p.y0() + y * p.s; for b in p.y[r..r + shape.w] { out.push(b) } }
+    for y in 0..shape.h / 2 { let r = p.c0() + y * (p.s / 2); for b in p.u[r..r + shape.w / 2] { out.push(b) } }
+    for y in 0..shape.h / 2 { let r = p.c0() + y * (p.s / 2); for b in p.v[r..r + shape.w / 2] { out.push(b) } }
+    out
+}
